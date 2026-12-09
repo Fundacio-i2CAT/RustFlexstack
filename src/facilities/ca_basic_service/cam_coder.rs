@@ -144,14 +144,10 @@ pub fn generation_delta_time_from_unix_ms(unix_ms: u64) -> GenerationDeltaTime {
     GenerationDeltaTime::from_unix_ms(unix_ms)
 }
 
-/// Return a [`GenerationDeltaTime`] for the current wall-clock time.
+/// Return a [`GenerationDeltaTime`] for the current time of the stack's time
+/// source ([`crate::security::time_service::unix_time_ms`]).
 pub fn generation_delta_time_now() -> GenerationDeltaTime {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    generation_delta_time_from_unix_ms(ms)
+    generation_delta_time_from_unix_ms(crate::security::time_service::unix_time_ms())
 }
 
 // ─── ITS PDU Header helper ────────────────────────────────────────────────────

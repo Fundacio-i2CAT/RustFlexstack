@@ -17,7 +17,6 @@
 use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
 
 use crate::facilities::local_dynamic_map::ldm_constants::now_its_ms;
 use crate::facilities::local_dynamic_map::ldm_storage::{ItsDataObject, LdmStore, StoredRecord};
@@ -42,7 +41,8 @@ struct SubscriptionEntry {
     id: u64,
     request: SubscribeDataObjectsReq,
     tx: Sender<RequestDataObjectsResp>,
-    last_notified: Instant,
+    /// TimestampIts (ms) of the last notification, on the stack's time source.
+    last_notified: u64,
 }
 
 // ─── LdmService ──────────────────────────────────────────────────────────────
@@ -232,7 +232,7 @@ impl LdmService {
             id,
             request: req,
             tx,
-            last_notified: Instant::now(),
+            last_notified: now_its_ms(),
         });
         SubscribeDataObjectsResp {
             result: SubscribeDataObjectsResult::Successful,
@@ -257,7 +257,10 @@ impl LdmService {
         }
     }
 
-    /// Called by the maintenance thread (typically 1 Hz).
+    /// Called by the maintenance cycle (typically 1 Hz).
+    ///
+    /// Intervals are measured on TimestampIts (the stack's time source), as in
+    /// FlexStack, so they follow simulated time in a simulation.
     ///
     /// For each subscription whose `notify_interval_ms` has elapsed since it
     /// was last fired, build the current matching result set and send it
@@ -266,10 +269,10 @@ impl LdmService {
     pub fn fire_subscriptions(&self) {
         let store = self.store.read().unwrap();
         let mut subs = self.subscriptions.lock().unwrap();
-        let now = Instant::now();
+        let now = now_its_ms();
 
         subs.retain_mut(|s| {
-            let elapsed_ms = now.duration_since(s.last_notified).as_millis() as u64;
+            let elapsed_ms = now.saturating_sub(s.last_notified);
             if elapsed_ms < s.request.notify_interval_ms {
                 return true; // not yet time to notify — keep alive
             }

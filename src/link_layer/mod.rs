@@ -7,6 +7,7 @@
 //! uses to send and receive raw packets.  Any concrete implementation
 //! (Ethernet, C-V2X, loopback, …) can implement this trait.
 
+pub mod cv2x_flow;
 pub mod packet_consts;
 pub mod raw_link_layer;
 

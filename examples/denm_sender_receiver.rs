@@ -205,6 +205,7 @@ fn main() {
         denm_interval_ms: 1_000,
         time_period_ms: 30_000,
         relevance_radius_m: 1_000,
+        ..DENRequest::default()
     });
 
     // ── GPS publisher loop ────────────────────────────────────────────────────

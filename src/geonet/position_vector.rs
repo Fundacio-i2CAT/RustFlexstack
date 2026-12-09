@@ -21,6 +21,18 @@ impl Tst {
         }
     }
 
+    /// TST of an ITS time instant: TimestampIts mod 2³² (EN 302 636-4-1).
+    pub fn from_its_timestamp(t: crate::facilities::poti::ItsTimestamp) -> Self {
+        Tst {
+            msec: t.tst_millis(),
+        }
+    }
+
+    /// TST in milliseconds (TAI, mod 2³²).
+    pub fn millis(&self) -> u32 {
+        self.msec
+    }
+
     pub fn set_in_normal_timestamp_seconds(sec: u64) -> Self {
         Self::set_in_normal_timestamp_milliseconds(sec * 1000)
     }
@@ -148,6 +160,34 @@ impl PartialEq for LongPositionVector {
 }
 
 impl LongPositionVector {
+    /// The long position vector of `gn_addr` from the PoTi NF-SAP data (ETSI
+    /// EN 302 890-2 Table 2): position of reference point 0, TST from the
+    /// instant of the state (TimestampIts mod 2³²), speed (0,01 m/s, 15 bits) and
+    /// heading (0,1°), and PAI set when the horizontal confidence is below
+    /// `itsGnPaiInterval / 2` ([`NetworkPosition::pai`]).
+    ///
+    /// [`NetworkPosition::pai`]: crate::facilities::poti::NetworkPosition::pai
+    pub fn from_poti(
+        position: &crate::facilities::poti::NetworkPosition,
+        gn_addr: GNAddress,
+        its_gn_pai_interval_m: f64,
+    ) -> Self {
+        use crate::facilities::poti::units;
+        LongPositionVector {
+            gn_addr,
+            tst: Tst::from_its_timestamp(position.timestamp),
+            latitude: units::latitude(Some(position.latitude_deg)) as u32,
+            longitude: units::longitude(Some(position.longitude_deg)) as u32,
+            pai: position.pai(its_gn_pai_interval_m),
+            s: position
+                .speed_mps
+                .map_or(0, |v| ((v.max(0.0) / 0.01) as u16).min(0x7FFF)),
+            h: position
+                .heading_deg
+                .map_or(0, |h| ((h.rem_euclid(360.0) * 10.0) as u16) % 3600),
+        }
+    }
+
     /// Update position, speed, heading and accuracy from a GPS measurement.
     ///
     /// * `latitude_deg`  – latitude in degrees (positive = North)
@@ -185,7 +225,6 @@ impl LongPositionVector {
         pai: bool,
         fix_time_ms: Option<u64>,
     ) {
-        use std::time::SystemTime;
         // Encode latitude and longitude as 1/10 microdegrees (i32, cast to u32)
         self.latitude = ((latitude_deg * 1e7) as i32) as u32;
         self.longitude = ((longitude_deg * 1e7) as i32) as u32;
@@ -195,12 +234,7 @@ impl LongPositionVector {
         self.h = ((heading_deg * 10.0) as u16) % 3600;
         self.pai = pai;
         // TST: acquisition time of the position (TAI), the current time if unknown
-        let unix_ms = fix_time_ms.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
-        });
+        let unix_ms = fix_time_ms.unwrap_or_else(crate::security::time_service::unix_time_ms);
         self.tst = Tst::set_in_normal_timestamp_milliseconds(unix_ms);
     }
 }
@@ -256,6 +290,71 @@ impl PartialEq for ShortPositionVector {
 mod tests {
     use super::*;
     use crate::geonet::gn_address::{GNAddress, M, MID, ST};
+
+    // ── From PoTi (EN 302 890-2 NF-SAP) ────────────────────────────────
+
+    fn network_position(
+        semi_major_m: Option<f64>,
+        reliable: bool,
+    ) -> crate::facilities::poti::NetworkPosition {
+        use crate::facilities::poti::{ItsTimestamp, NetworkPosition, PosConfidenceEllipse};
+        NetworkPosition {
+            timestamp: ItsTimestamp::parse_iso8601_utc("2026-11-30T10:00:00.250Z").unwrap(),
+            latitude_deg: 41.3851,
+            longitude_deg: 2.1734,
+            horizontal: semi_major_m.map(|a| PosConfidenceEllipse {
+                semi_major_m: a,
+                semi_minor_m: 1.0,
+                orientation_deg: 0.0,
+            }),
+            speed_mps: Some(13.89),
+            heading_deg: Some(90.25),
+            reliable,
+        }
+    }
+
+    /// GeoNetworking gets time, position and the horizontal confidence from
+    /// PoTi (NF-SAP, Table 2): the long position vector carries them (EN 302 890-2 5.5.2).
+    #[test]
+    fn lpv_from_poti() {
+        let addr = GNAddress::new(M::GnUnicast, ST::PassengerCar, MID::new([1, 2, 3, 4, 5, 6]));
+        let p = network_position(Some(3.0), true);
+        let lpv = LongPositionVector::from_poti(&p, addr, 80.0);
+        assert_eq!(lpv.gn_addr, addr);
+        assert_eq!(lpv.tst, Tst::from_its_timestamp(p.timestamp));
+        assert_eq!(lpv.tst.millis(), p.timestamp.tst_millis());
+        // Same TST as the UTC conversion in use (after 2017).
+        assert_eq!(
+            lpv.tst,
+            Tst::set_in_normal_timestamp_milliseconds(p.timestamp.to_unix_utc_micros() / 1_000)
+        );
+        assert_eq!(
+            (lpv.latitude as i32, lpv.longitude as i32),
+            (413_851_000, 21_734_000)
+        );
+        assert_eq!((lpv.s, lpv.h), (1389, 902));
+        assert!(lpv.pai);
+        // Round trip through the 24-byte encoding.
+        assert_eq!(LongPositionVector::decode(lpv.encode()), lpv);
+    }
+
+    /// PAI = semi-major confidence < itsGnPaiInterval / 2 (EN 302 890-2 5.5.2); unset
+    /// without confidence or when PoTi reports the state as unreliable.
+    #[test]
+    fn pai_rule() {
+        assert!(network_position(Some(39.99), true).pai(80.0));
+        assert!(!network_position(Some(40.0), true).pai(80.0));
+        assert!(
+            !network_position(Some(5.0), true).pai(8.0),
+            "MIB interval used"
+        );
+        assert!(!network_position(None, true).pai(80.0));
+        assert!(!network_position(Some(3.0), false).pai(80.0));
+        // The larger axis counts (semi-minor may exceed semi-major in PoTi).
+        let mut p = network_position(Some(3.0), true);
+        p.horizontal.as_mut().unwrap().semi_minor_m = 45.0;
+        assert!(!p.pai(80.0));
+    }
 
     // ── Tst ────────────────────────────────────────────────────────────
 

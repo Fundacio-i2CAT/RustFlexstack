@@ -21,7 +21,6 @@ use crate::facilities::local_dynamic_map::LdmHandle;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// ITS-AID of the service (ETSI TS 102 965).
 pub const CAM_ITS_AID: u64 = 36;
@@ -122,10 +121,7 @@ impl CAMReceptionManagement {
             return Err("CAM content not permitted by the signer's SSP".to_string());
         }
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now_ms = crate::security::time_service::unix_time_ms();
 
         let utc_timestamp = cam
             .cam

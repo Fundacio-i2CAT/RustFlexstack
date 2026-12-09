@@ -12,6 +12,11 @@
 //! This variant includes graceful Ctrl+C shutdown to properly close C-V2X
 //! TX/RX flows.
 //!
+//! Position and time come from a PoTi entity (ETSI EN 302 890-2) fed by gpsd
+//! TPV reports or by a simulated track; CAM, VAM, GeoNetworking (and the
+//! security header's generationLocation), DEN keep-alive and the LDM take its
+//! states, as in `v2x_cli`.
+//!
 //! # Building
 //! ```text
 //! cd cohda-toolchain && ./build-cv2x.sh --release --examples v2x_cli_cv2x
@@ -25,7 +30,7 @@
 //! # Send CAMs with real GPS and security:
 //! ./v2x_cli_cv2x --send cam --gpsd --security --at 1
 //!
-//! # Send VAMs with static GPS:
+//! # Send VAMs from a simulated track:
 //! ./v2x_cli_cv2x --send vam --lat 41.386 --lon 2.112
 //! ```
 //!
@@ -49,18 +54,20 @@ use rustflexstack::facilities::ca_basic_service::{
 use rustflexstack::facilities::decentralized_environmental_notification_service::{
     DecentralizedEnvironmentalNotificationService, VehicleData as DenmVehicleData,
 };
-use rustflexstack::facilities::gpsd_location_service::GpsdLocationService;
 use rustflexstack::facilities::local_dynamic_map::{
     ldm_constants::ITS_AID_CAM,
     ldm_types::{RegisterDataConsumerReq, RegisterDataProviderReq},
     LdmFacility,
 };
-use rustflexstack::facilities::location_service::{GpsFix, LocationService};
+use rustflexstack::facilities::poti::{
+    gpsd, install_gnss_clock, ChronyClock, ClockAccuracy, ConfidenceLevel, GnssClockConfig,
+    HorizontalUncertainty, KinematicState, PositionMeasurement, Poti, PotiConfig, StationClock,
+    StationGeometry, StationType, SystemClock, TpvSource,
+};
 use rustflexstack::facilities::vru_awareness_service::{DeviceData, VruAwarenessService};
 use rustflexstack::geonet::basic_header::{BasicHeader, BasicNH};
 use rustflexstack::geonet::gn_address::{GNAddress, M, MID, ST};
 use rustflexstack::geonet::mib::Mib;
-use rustflexstack::geonet::position_vector::LongPositionVector;
 use rustflexstack::geonet::router::Router as GNRouter;
 use rustflexstack::geonet::service_access_point::SecurityIndication;
 use rustflexstack::link_layer::cv2x_link_layer::Cv2xLinkLayer;
@@ -108,11 +115,24 @@ OPTIONS:
     --ea-cert <PATH>       EA certificate file [default: <certs-dir>/ea.cert or ea.coer]
     --aa-cert <PATH>       AA certificate file [default: <certs-dir>/aa.cert or aa.coer]
     --reprovision          Force reprovisioning from PKI even if cached AT exists
-    --at <1|2>             Authorization Ticket index (static mode) [default: 1]
+    --at <N>               Authorization Ticket at<N>.cert/.key (static mode) [default: 1]
     --certs-dir <PATH>     Certificate directory [default: certs/]
-    --gpsd [<ADDR>]        Use real GPS from gpsd [default addr: 127.0.0.1:2947]
-    --lat <DEG>            Static GPS latitude [default: 41.552]
-    --lon <DEG>            Static GPS longitude [default: 2.134]
+    --gpsd [<ADDR>]        Feed PoTi from gpsd [default addr: 127.0.0.1:2947]
+    --lat <DEG>            Start of the simulated track (no gpsd), latitude [default: 41.552]
+    --lon <DEG>            Start of the simulated track (no gpsd), longitude [default: 2.134]
+    --antenna <X,Y,Z>      GNSS antenna in the vehicle bounding box (m, x forward from the
+                           front, y left, z up from the ground) [default: at the reference
+                           point, i.e. no lever arm]
+    --gpsd-scale <K>       gpsd error estimates × K are 95 % per-axis values (calibrated with the
+                           gpsd_error_calibration example) [default: 1, gpsd's guess]
+    --gnss-clock           The station clock is disciplined by gpsd itself (PPS reports, else fix
+                           times) and is the stack's one clock; for hosts without chrony
+                           [requires --gpsd]
+    --chrony               The host clock is disciplined by chrony (recommended: GNSS + PPS);
+                           the station clock accuracy is read from `chronyc -c tracking`
+    --clock-accuracy-ms <MS>
+                           Station clock accuracy for PoTi, when known otherwise
+                           [default: unknown, counted as 20 ms in the confidences]
     -h, --help             Print this help
 
 EXAMPLES:
@@ -125,7 +145,7 @@ EXAMPLES:
     # Send CAMs with PKI certificates:
     ./v2x_cli_cv2x --send cam --pki --ea-url http://localhost:8080 --aa-url http://localhost:8081
 
-    # Send VAMs with static position:
+    # Send VAMs from a simulated track:
     ./v2x_cli_cv2x --send vam --lat 41.386 --lon 2.112
 "#
     );
@@ -144,42 +164,52 @@ fn build_security_stack(at_index: usize, certs_dir: &str) -> SignService {
     let root_ca = Certificate::from_bytes(&root_bytes, None);
     let aa = Certificate::from_bytes(&aa_bytes, Some(root_ca.clone()));
 
-    let at1_cert_bytes = fs::read(cert_dir.join("at1.cert")).expect("at1.cert not found");
-    let at2_cert_bytes = fs::read(cert_dir.join("at2.cert")).expect("at2.cert not found");
+    // Own AT: at<at_index>.cert / .key. Every other at<k>.cert in the
+    // directory is a known peer AT (generate_certificate_chain --ats N).
+    let load_at = |k: usize| {
+        let bytes = fs::read(cert_dir.join(format!("at{k}.cert"))).unwrap_or_else(|_| {
+            panic!("at{k}.cert not found — run generate_certificate_chain (--ats / --extend)")
+        });
+        Certificate::from_bytes(&bytes, Some(aa.clone()))
+    };
+    let own_cert = load_at(at_index);
+    let peer_certs: Vec<Certificate> = at_indices(cert_dir)
+        .into_iter()
+        .filter(|k| *k != at_index)
+        .map(load_at)
+        .collect();
 
-    let at1 = Certificate::from_bytes(&at1_cert_bytes, Some(aa.clone()));
-    let at2 = Certificate::from_bytes(&at2_cert_bytes, Some(aa.clone()));
-
-    let own_key_file = if at_index == 1 { "at1.key" } else { "at2.key" };
-    let key_bytes = fs::read(cert_dir.join(own_key_file))
+    let own_key_file = format!("at{at_index}.key");
+    let key_bytes = fs::read(cert_dir.join(&own_key_file))
         .unwrap_or_else(|_| panic!("{} not found", own_key_file));
 
     let mut backend = EcdsaBackend::new();
     let key_id = backend.import_signing_key(&key_bytes);
 
-    let own_cert = if at_index == 1 {
-        at1.clone()
-    } else {
-        at2.clone()
-    };
-    let peer_cert = if at_index == 1 {
-        at2.clone()
-    } else {
-        at1.clone()
-    };
-
-    let cert_library = CertificateLibrary::new(
-        &backend,
-        vec![root_ca],
-        vec![aa],
-        vec![own_cert.clone(), peer_cert],
-    );
+    let mut at_certs = vec![own_cert.clone()];
+    at_certs.extend(peer_certs);
+    let cert_library = CertificateLibrary::new(&backend, vec![root_ca], vec![aa], at_certs);
 
     let mut sign_service = SignService::new(backend, cert_library);
     let own = OwnCertificate::new(own_cert, key_id);
     sign_service.add_own_certificate(own);
 
     sign_service
+}
+
+/// Indices k of the `at<k>.cert` files in `dir`, sorted.
+fn at_indices(dir: &Path) -> Vec<usize> {
+    let mut indices: Vec<usize> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.strip_prefix("at")?.strip_suffix(".cert")?.parse().ok()
+        })
+        .collect();
+    indices.sort_unstable();
+    indices
 }
 
 fn load_cert_from_first_available(
@@ -471,6 +501,11 @@ fn main() {
     let mut gpsd_addr = "127.0.0.1:2947".to_string();
     let mut lat = 41.552_f64;
     let mut lon = 2.134_f64;
+    let mut antenna: Option<(f64, f64, f64)> = None;
+    let mut clock_accuracy = ClockAccuracy::Unknown;
+    let mut use_chrony = false;
+    let mut use_gnss_clock = false;
+    let mut gpsd_scale = 1.0f64;
 
     let mut i = 1;
     while i < args.len() {
@@ -523,8 +558,10 @@ fn main() {
             }
             "--at" => {
                 i += 1;
-                at_index = args[i].parse::<usize>().expect("--at must be 1 or 2");
-                assert!(at_index == 1 || at_index == 2, "--at must be 1 or 2");
+                at_index = args[i]
+                    .parse::<usize>()
+                    .expect("--at must be a positive integer");
+                assert!(at_index >= 1, "--at must be a positive integer");
             }
             "--certs-dir" => {
                 i += 1;
@@ -545,6 +582,39 @@ fn main() {
                 i += 1;
                 lon = args[i].parse::<f64>().expect("--lon must be a number");
             }
+            "--antenna" => {
+                i += 1;
+                let v: Vec<f64> = args[i]
+                    .split(',')
+                    .map(|x| {
+                        x.trim()
+                            .parse::<f64>()
+                            .expect("--antenna must be X,Y,Z in metres")
+                    })
+                    .collect();
+                assert_eq!(v.len(), 3, "--antenna must be X,Y,Z in metres");
+                antenna = Some((v[0], v[1], v[2]));
+            }
+            "--gpsd-scale" => {
+                i += 1;
+                gpsd_scale = args[i]
+                    .parse::<f64>()
+                    .expect("--gpsd-scale must be a number");
+                assert!(gpsd_scale > 0.0, "--gpsd-scale must be positive");
+            }
+            "--gnss-clock" => {
+                use_gnss_clock = true;
+            }
+            "--chrony" => {
+                use_chrony = true;
+            }
+            "--clock-accuracy-ms" => {
+                i += 1;
+                let ms = args[i]
+                    .parse::<f64>()
+                    .expect("--clock-accuracy-ms must be a number");
+                clock_accuracy = ClockAccuracy::Known(Duration::from_secs_f64(ms.max(0.0) / 1e3));
+            }
             other => {
                 eprintln!("Unknown argument: {}", other);
                 print_help();
@@ -553,6 +623,19 @@ fn main() {
         }
         i += 1;
     }
+
+    if use_gnss_clock && !use_gpsd {
+        eprintln!("--gnss-clock requires --gpsd");
+        std::process::exit(1);
+    }
+    if use_gnss_clock && use_chrony {
+        eprintln!("--gnss-clock and --chrony are exclusive");
+        std::process::exit(1);
+    }
+    // One station clock (EN 302 890-2 5.4.6, 6.3.4): with --gnss-clock the
+    // GNSS-disciplined clock becomes the stack's time source before anything
+    // (security, timers) reads it.
+    let gnss_clock = use_gnss_clock.then(|| install_gnss_clock(GnssClockConfig::default()));
 
     // ── Banner ───────────────────────────────────────────────────────────
     println!("=== V2X CLI (C-V2X link layer) ===");
@@ -579,9 +662,12 @@ fn main() {
         println!("  Certs:    {}/", certs_dir);
     }
     if use_gpsd {
-        println!("GPS source: gpsd ({})", gpsd_addr);
+        println!("Position:   PoTi fed by gpsd ({})", gpsd_addr);
     } else {
-        println!("GPS source: static ({:.6}, {:.6})", lat, lon);
+        println!(
+            "Position:   PoTi fed by a simulated track from ({:.6}, {:.6})",
+            lat, lon
+        );
     }
     println!("Services:   CAM (rx) + DENM (rx) + VAM (rx)");
     println!();
@@ -617,44 +703,50 @@ fn main() {
     mib.itsGnLocalGnAddr = GNAddress::new(M::GnMulticast, station_type, MID::new(mac));
     mib.itsGnBeaconServiceRetransmitTimer = 0;
 
-    // ── Location Service ─────────────────────────────────────────────────
-    let gn_gps_rx;
-    let cam_gps_rx: Option<mpsc::Receiver<GpsFix>>;
-    let vam_gps_rx: Option<mpsc::Receiver<GpsFix>>;
-    let ldm_gps_rx;
-    let mut static_loc_svc: Option<LocationService> = None;
-
-    if use_gpsd {
-        let mut svc = GpsdLocationService::new(&gpsd_addr);
-        gn_gps_rx = svc.subscribe();
-        ldm_gps_rx = svc.subscribe();
-        cam_gps_rx = if send_mode.as_deref() == Some("cam") {
-            Some(svc.subscribe())
-        } else {
-            None
-        };
-        vam_gps_rx = if send_mode.as_deref() == Some("vam") {
-            Some(svc.subscribe())
-        } else {
-            None
-        };
-        svc.start();
+    // ── PoTi: position and time (ETSI EN 302 890-2) ─────────────────────
+    // One entity per station; every service takes its states (5.5): the
+    // reference point 0 position with 95 % confidences, timestamped with the
+    // instant it was measured (the GNSS fix epoch with gpsd).
+    let poti_station_type = match send_mode.as_deref() {
+        Some("vam") => StationType::Cyclist,
+        _ => StationType::PassengerCar,
+    };
+    let (length_m, width_m) = match poti_station_type {
+        StationType::Cyclist => (1.8, 0.6),
+        _ => (4.5, 1.8),
+    };
+    let mut geometry = StationGeometry::new(poti_station_type, length_m, width_m, (0.0, 0.0, 0.0));
+    geometry.antenna = antenna.unwrap_or_else(|| {
+        let (rx, ry) = geometry.reference_in_box();
+        (rx, ry, 0.0)
+    });
+    // One station clock (EN 302 890-2 6.3.4): the GNSS clock, or the host clock
+    // (which the stack's time source reads) with its accuracy from chrony or as
+    // given.
+    let station_clock: Arc<dyn StationClock> = if let Some(clock) = &gnss_clock {
+        clock.clone()
+    } else if use_chrony {
+        Arc::new(ChronyClock::new())
     } else {
-        let mut svc = LocationService::new();
-        gn_gps_rx = svc.subscribe();
-        ldm_gps_rx = svc.subscribe();
-        cam_gps_rx = if send_mode.as_deref() == Some("cam") {
-            Some(svc.subscribe())
-        } else {
-            None
-        };
-        vam_gps_rx = if send_mode.as_deref() == Some("vam") {
-            Some(svc.subscribe())
-        } else {
-            None
-        };
-        static_loc_svc = Some(svc);
-    }
+        Arc::new(SystemClock::new(clock_accuracy))
+    };
+    let mut poti = Poti::new(geometry, station_clock, PotiConfig::default())
+        .expect("invalid --antenna for the station's bounding box");
+    let gn_poti_rx = poti.subscribe();
+    let ldm_poti_rx = poti.subscribe();
+    let den_poti_rx = poti.subscribe();
+    // A receiver whose sender is dropped: the TX side of that service ends.
+    let unused = || mpsc::channel::<KinematicState>().1;
+    let cam_poti_rx = if send_mode.as_deref() == Some("cam") {
+        poti.subscribe()
+    } else {
+        unused()
+    };
+    let vam_poti_rx = if send_mode.as_deref() == Some("vam") {
+        poti.subscribe()
+    } else {
+        unused()
+    };
 
     // ── Spawn GN + BTP routers ───────────────────────────────────────────
     let (gn_handle, gn_to_ll_rx, gn_to_btp_rx) = GNRouter::spawn(mib, None, None, None);
@@ -754,20 +846,11 @@ fn main() {
         }
     });
 
-    // ── GPS → GN position vector ─────────────────────────────────────────
+    // ── PoTi → GN position vector (NF-SAP) and generationLocation (SF-SAP) ─
     let gn_h3 = gn_handle.clone();
     thread::spawn(move || {
-        while let Ok(fix) = gn_gps_rx.recv() {
-            let mut epv = LongPositionVector::decode([0u8; 24]);
-            epv.update_from_gps_at(
-                fix.latitude,
-                fix.longitude,
-                fix.speed_mps,
-                fix.heading_deg,
-                fix.pai,
-                fix.fix_time_ms,
-            );
-            gn_h3.update_position_vector(epv);
+        while let Ok(state) = gn_poti_rx.recv() {
+            gn_h3.update_from_poti(&state);
         }
     });
 
@@ -782,11 +865,11 @@ fn main() {
             application_id: ITS_AID_CAM,
         });
 
-    // ── GPS → LDM area centre ────────────────────────────────────────────
-    let ldm_center = ldm.area_center.clone();
+    // ── PoTi → LDM area centre ───────────────────────────────────────────
+    let ldm_area = ldm.clone();
     thread::spawn(move || {
-        while let Ok(fix) = ldm_gps_rx.recv() {
-            ldm_center.update((fix.latitude * 1e7) as i32, (fix.longitude * 1e7) as i32);
+        while let Ok(state) = ldm_poti_rx.recv() {
+            ldm_area.update_area_from_poti(&state);
         }
     });
 
@@ -797,11 +880,7 @@ fn main() {
         _ => 5,
     };
 
-    // CAM service — always active for RX; TX if --send cam
-    let cam_gps = cam_gps_rx.unwrap_or_else(|| {
-        let (_, rx) = mpsc::channel::<GpsFix>();
-        rx
-    });
+    // CAM service — always active for RX; TX (from PoTi states) if --send cam
     let cam_vehicle_data = CamVehicleData {
         station_id,
         ..CamVehicleData::default()
@@ -811,27 +890,31 @@ fn main() {
         cam_vehicle_data,
         Some(ldm.clone()),
     );
-    ca_svc.start(cam_gps);
+    ca_svc.start_with_poti(cam_poti_rx);
 
     // DENM service — always active for RX
     let denm_vehicle_data = DenmVehicleData {
         station_id,
         station_type: station_type_num,
     };
-    let (_den_svc, denm_rx) =
+    let (den_svc, denm_rx) =
         DecentralizedEnvironmentalNotificationService::new(btp_handle.clone(), denm_vehicle_data);
-
-    // VAM service — always active for RX; TX if --send vam
-    let vam_gps = vam_gps_rx.unwrap_or_else(|| {
-        let (_, rx) = mpsc::channel::<GpsFix>();
-        rx
+    // PoTi → DEN keep-alive forwarding ego position and trajectory (DENM traces)
+    let den_svc = Arc::new(den_svc);
+    let den_position = Arc::clone(&den_svc);
+    thread::spawn(move || {
+        while let Ok(state) = den_poti_rx.recv() {
+            den_position.set_ego_position_from_poti(&state);
+        }
     });
+
+    // VAM service — always active for RX; TX (from PoTi states) if --send vam
     let device_data = DeviceData {
         station_id,
         station_type: station_type_num,
     };
     let (vru_svc, vam_rx) = VruAwarenessService::new(btp_handle.clone(), device_data);
-    vru_svc.start(vam_gps);
+    vru_svc.start_with_poti(vam_poti_rx);
 
     // ── CAM printer ──────────────────────────────────────────────────────
     thread::spawn(move || {
@@ -903,45 +986,57 @@ fn main() {
         }
     });
 
-    // ── Start GPS ────────────────────────────────────────────────────────
+    // ── Feed PoTi ────────────────────────────────────────────────────────
     thread::sleep(Duration::from_millis(100));
 
-    if let Some(mut loc_svc) = static_loc_svc {
-        println!("Publishing simulated GPS fixes @ 10 Hz — Ctrl+C to stop\n");
+    if use_gpsd {
+        println!("PoTi fed by gpsd — Ctrl+C to stop\n");
+        // gpsd in the background; the main thread waits for Ctrl+C to close
+        // the C-V2X flows.
+        let source = TpvSource::new(ConfidenceLevel::Percent95PerAxis, gpsd_scale);
+        let addr = gpsd_addr.clone();
+        thread::spawn(move || gpsd::run(&addr, &mut poti, &source, gnss_clock.as_deref()));
+        while running.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(1));
+        }
+    } else {
+        println!("PoTi fed by a simulated track @ 10 Hz — Ctrl+C to stop\n");
         let mut sim_lat = lat;
         let mut sim_lon = lon;
         let mut sim_heading = 0.0f64;
         let sim_speed = 10.0f64; // ~36 km/h
-        let earth_r = 6_371_000.0f64;
         let dt = 0.1f64; // 100 ms (10 Hz)
+        let turn_deg = 5.0f64; // per step, to the right: > 4° (EN 302 637-2 condition 1)
 
         while running.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
-
-            // Heading change > 4.0 deg threshold (ETSI TS 103 900 §6.1.3 condition 1)
-            sim_heading = (sim_heading + 5.0) % 360.0;
-
-            // Position update (flat-Earth approximation)
-            let d = sim_speed * dt;
-            let heading_rad = sim_heading.to_radians();
-            let lat_rad = sim_lat.to_radians();
-            sim_lat += (d * heading_rad.cos() / earth_r).to_degrees();
-            sim_lon += (d * heading_rad.sin() / (earth_r * lat_rad.cos())).to_degrees();
-
-            loc_svc.publish(GpsFix {
-                latitude: sim_lat,
-                longitude: sim_lon,
-                altitude_m: 120.0,
-                speed_mps: sim_speed,
-                heading_deg: sim_heading,
-                pai: true,
-                fix_time_ms: None,
+            sim_heading = (sim_heading + turn_deg) % 360.0;
+            let h = sim_heading.to_radians();
+            (sim_lat, sim_lon) = rustflexstack::facilities::poti::geodesy::offset_position(
+                sim_lat,
+                sim_lon,
+                sim_speed * dt * h.sin(),
+                sim_speed * dt * h.cos(),
+            );
+            // Exact simulated positions: zero uncertainty; the station clock
+            // stamps them (no acquisition time).
+            let mut m = PositionMeasurement::at(None, sim_lat, sim_lon);
+            m.altitude_hae_m = Some(120.0);
+            m.speed_mps = Some(sim_speed);
+            m.heading_deg = Some(sim_heading);
+            m.vertical_speed_mps = Some(0.0);
+            m.horizontal_uncertainty = Some(HorizontalUncertainty::Axes {
+                east_m: 0.0,
+                north_m: 0.0,
             });
-        }
-    } else {
-        println!("GPSD location service active — Ctrl+C to stop\n");
-        while running.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(1));
+            m.vertical_uncertainty_m = Some(0.0);
+            m.speed_uncertainty_mps = Some(0.0);
+            m.heading_uncertainty_deg = Some(0.0);
+            // Turning right: yaw rate negative (positive is to the left).
+            m.motion.dynamics.yaw_rate_dps = Some(-turn_deg / dt);
+            m.motion.confidence.yaw_rate_dps = Some(0.0);
+            m.level = ConfidenceLevel::Percent95;
+            poti.update(m);
         }
     }
 

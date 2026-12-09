@@ -16,17 +16,27 @@
 //! | **SPS** (Semi-Persistent Scheduling) | Reserved periodic bandwidth | CAMs — predictable latency |
 //! | **Event** | Contention-based, best-effort | DENMs, VAMs, LS — sporadic |
 //!
-//! The link layer inspects the **`tc_id`** field in the GeoNet Common Header
-//! of each outbound packet (byte offset 6 from the start of the GN payload)
-//! to decide which TX flow to use.  The default classifier sends packets
-//! with `tc_id == 0` (the CAM default) via SPS and everything else via the
-//! event flow.  A custom classifier can be supplied at construction time.
+//! The flow and the priority of each packet follow
+//! [`super::cv2x_flow`] (the same policy as the Python `PythonCV2XLinkLayer`):
 //!
-//! # Protocol byte
+//! - CAMs (BTP port 2001) take the SPS flow, whose reservation is the
+//!   largest CAM the stack sends (522 octets with the Non-IP Type) every
+//!   100 ms, at the PPPP of the CAM traffic class ([`Cv2xSpsConfig`]);
+//! - every other packet (DENM, VAM, CPM, ...) takes the event flow;
+//! - each packet carries the IPv6 Traffic Class of its PPPP = TC ID + 1
+//!   (ETSI TS 103 836-4-3 Table 3), which sets the event flow priority.
 //!
-//! The Qualcomm non-IP C-V2X interface prepends a single 0x03 byte to every
-//! frame (matching the Python `PythonCV2XLinkLayer` behaviour).  This byte is
-//! added on TX and stripped on RX automatically.
+//! The traffic class and BTP port are read inside the IEEE 1609.2 signed data
+//! when the packet is secured. A custom classifier can be supplied at
+//! construction time.
+//!
+//! # Non-IP Type header
+//!
+//! Every frame on the Qualcomm non-IP C-V2X interface starts with the one-octet
+//! Non-IP Type header (3GPP TS 24.334 11.5), set to 3, the ETSI-ITS V2X message
+//! family (TS 24.386 7.1; ETSI TS 103 836-4-3 6.1). It is added on TX. On RX,
+//! only frames of type 3 are delivered to GeoNetworking, without the header
+//! (TS 103 836-4-3 6.2). This matches the Python `PythonCV2XLinkLayer`.
 //!
 //! # Concurrency design
 //!
@@ -40,43 +50,21 @@
 //! Both threads communicate exclusively through `std::sync::mpsc` channels.
 
 use super::cv2x_ffi::Cv2xHandle;
+use super::cv2x_flow::{
+    default_flow, pppp, telux_priority, tx_decision, Cv2xFlow, Cv2xSpsConfig, GnTxInfo,
+};
+use super::packet_consts::{strip_non_ip_type, NON_IP_TYPE_ETSI_ITS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-/// Protocol byte prepended to every C-V2X non-IP frame.
-const CV2X_PROTOCOL_BYTE: u8 = 0x03;
+/// Non-IP Type header prepended to every C-V2X non-IP frame: the V2X message
+/// family ETSI-ITS (3GPP TS 24.334 11.5, TS 24.386 7.1).
+const CV2X_PROTOCOL_BYTE: u8 = NON_IP_TYPE_ETSI_ITS;
 
 /// Maximum receive buffer size (matches the C wrapper `BUF_LEN`).
 const RX_BUF_LEN: usize = 3000;
-
-/// Byte offset of the `tc_id` field within a GeoNet payload.
-///
-/// Layout:  BasicHeader (4 bytes) | CommonHeader (8 bytes) | …
-/// Within CommonHeader: `[nh|reserved][ht|hst][tc][flags][pl_hi][pl_lo][mhl][reserved2]`
-/// So `tc` is at CommonHeader byte index 2  →  absolute offset 4 + 2 = 6.
-const TC_BYTE_OFFSET: usize = 6;
-
-/// Default SPS classifier: returns `true` (use SPS flow) when `tc_id == 0`.
-///
-/// `tc_id == 0` is the default TrafficClass used by the CA Basic Service for
-/// CAM packets in this codebase.
-fn default_sps_classifier(tc_id: u8) -> bool {
-    tc_id == 0
-}
-
-/// Extract the 6-bit `tc_id` from a GeoNet payload.
-///
-/// Returns `None` if the packet is too short to contain the Common Header.
-fn extract_tc_id(gn_payload: &[u8]) -> Option<u8> {
-    if gn_payload.len() > TC_BYTE_OFFSET {
-        // tc_id is the lower 6 bits of the TrafficClass byte
-        Some(gn_payload[TC_BYTE_OFFSET] & 0b0011_1111)
-    } else {
-        None
-    }
-}
 
 // ------------------------------------------------------------------
 // Cv2xLinkLayer
@@ -92,43 +80,52 @@ pub struct Cv2xLinkLayer {
     gn_rx: Receiver<Vec<u8>>,
     handle: Cv2xHandle,
     stop_flag: Arc<AtomicBool>,
-    sps_classifier: fn(u8) -> bool,
+    sps: Cv2xSpsConfig,
+    classifier: fn(&GnTxInfo) -> Cv2xFlow,
 }
 
 impl Cv2xLinkLayer {
-    /// Create a new `Cv2xLinkLayer`.
+    /// Create a new `Cv2xLinkLayer` with the default CAM reservation
+    /// ([`Cv2xSpsConfig::default`]: CAM TC 2, 100 ms, 522 octets) and flow
+    /// choice ([`default_flow`]).
     ///
     /// * `gn_tx` — sender into the GeoNetworking router (radio → GN direction).
     /// * `gn_rx` — receiver from the GeoNetworking router (GN → radio direction).
     ///
     /// Panics if the C-V2X radio stack fails to initialise.
     pub fn new(gn_tx: Sender<Vec<u8>>, gn_rx: Receiver<Vec<u8>>) -> Self {
-        let handle = Cv2xHandle::new().expect("Failed to initialise C-V2X radio stack");
-        Cv2xLinkLayer {
-            gn_tx,
-            gn_rx,
-            handle,
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            sps_classifier: default_sps_classifier,
-        }
+        Self::with_config(gn_tx, gn_rx, Cv2xSpsConfig::default(), default_flow)
     }
 
-    /// Create a new `Cv2xLinkLayer` with a custom SPS classifier.
-    ///
-    /// The classifier receives the 6-bit `tc_id` from the GeoNet Common Header
-    /// and returns `true` if the packet should be sent via the SPS flow.
+    /// Create a new `Cv2xLinkLayer` with a custom flow classifier.
     pub fn with_classifier(
         gn_tx: Sender<Vec<u8>>,
         gn_rx: Receiver<Vec<u8>>,
-        sps_classifier: fn(u8) -> bool,
+        classifier: fn(&GnTxInfo) -> Cv2xFlow,
     ) -> Self {
-        let handle = Cv2xHandle::new().expect("Failed to initialise C-V2X radio stack");
+        Self::with_config(gn_tx, gn_rx, Cv2xSpsConfig::default(), classifier)
+    }
+
+    /// Create a new `Cv2xLinkLayer` with the CAM reservation `sps` (set
+    /// `cam_traffic_class_id` to the CA Basic Service traffic class) and the
+    /// flow classifier `classifier`.
+    ///
+    /// Panics if the C-V2X radio stack fails to initialise.
+    pub fn with_config(
+        gn_tx: Sender<Vec<u8>>,
+        gn_rx: Receiver<Vec<u8>>,
+        sps: Cv2xSpsConfig,
+        classifier: fn(&GnTxInfo) -> Cv2xFlow,
+    ) -> Self {
+        let handle =
+            Cv2xHandle::with_sps_config(&sps).expect("Failed to initialise C-V2X radio stack");
         Cv2xLinkLayer {
             gn_tx,
             gn_rx,
             handle,
             stop_flag: Arc::new(AtomicBool::new(false)),
-            sps_classifier,
+            sps,
+            classifier,
         }
     }
 
@@ -151,7 +148,8 @@ impl Cv2xLinkLayer {
             gn_rx,
             handle,
             stop_flag,
-            sps_classifier,
+            sps,
+            classifier,
         } = self;
 
         // We need the handle accessible from both threads.  Since the C
@@ -201,13 +199,12 @@ impl Cv2xLinkLayer {
 
                 // Data available
                 match handle_rx.receive(&mut buf) {
-                    Ok(n) if n > 1 => {
-                        // Strip the leading 0x03 protocol byte
-                        let payload = buf[1..n].to_vec();
-                        let _ = gn_tx.send(payload);
-                    }
-                    Ok(_) => {
-                        // Empty or single-byte frame — skip
+                    Ok(n) => {
+                        // Non-IP Type header: only ETSI-ITS SDUs go to
+                        // GeoNetworking (ETSI TS 103 836-4-3 clause 6.2).
+                        if let Some(packet) = strip_non_ip_type(&buf[..n]) {
+                            let _ = gn_tx.send(packet.to_vec());
+                        }
                     }
                     Err(()) => {
                         eprintln!("[CV2X RX] receive error");
@@ -219,6 +216,7 @@ impl Cv2xLinkLayer {
         });
 
         let tx_join = thread::spawn(move || {
+            let mut warned_sps_priority = false;
             loop {
                 if stop_flag_tx.load(Ordering::Relaxed) {
                     break;
@@ -234,19 +232,29 @@ impl Cv2xLinkLayer {
                 frame.push(CV2X_PROTOCOL_BYTE);
                 frame.extend_from_slice(&gn_payload);
 
-                // Decide SPS vs event based on tc_id
-                let use_sps = extract_tc_id(&gn_payload)
-                    .map(sps_classifier)
-                    .unwrap_or(true); // Default to SPS for malformed packets
-
-                let result = if use_sps {
-                    handle_tx.send_sps(&frame)
-                } else {
-                    handle_tx.send_event(&frame)
+                // Flow and priority of the packet (CAM -> SPS, others -> event).
+                let (flow, traffic_class) = tx_decision(&gn_payload, classifier);
+                let result = match flow {
+                    Cv2xFlow::Sps => {
+                        // The modem sends SPS packets at the reservation's
+                        // priority, set once at flow creation.
+                        if !warned_sps_priority
+                            && telux_priority(traffic_class) != sps.telux_priority()
+                        {
+                            eprintln!(
+                                "[CV2X TX] CAM with PPPP {} on an SPS flow reserved at PPPP {}",
+                                traffic_class,
+                                pppp(sps.cam_traffic_class_id)
+                            );
+                            warned_sps_priority = true;
+                        }
+                        handle_tx.send_sps(&frame, traffic_class)
+                    }
+                    Cv2xFlow::Event => handle_tx.send_event(&frame, traffic_class),
                 };
 
                 if result.is_err() {
-                    eprintln!("[CV2X TX] Send error (sps={})", use_sps);
+                    eprintln!("[CV2X TX] Send error ({flow:?})");
                 }
             }
             eprintln!("[CV2X TX] Channel closed, thread exiting");
@@ -260,43 +268,4 @@ impl Cv2xLinkLayer {
 // Tests
 // ------------------------------------------------------------------
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_tc_id_from_valid_packet() {
-        // Construct a minimal GN packet: 4-byte BasicHeader + 8-byte CommonHeader
-        let mut packet = vec![0u8; 12];
-        // Set tc byte at offset 6 to 0b1100_0101 → tc_id = 0b00_0101 = 5
-        packet[6] = 0b1100_0101;
-        assert_eq!(extract_tc_id(&packet), Some(5));
-    }
-
-    #[test]
-    fn extract_tc_id_cam_default() {
-        // CAM default: tc_id = 0
-        let mut packet = vec![0u8; 12];
-        packet[6] = 0b0000_0000;
-        assert_eq!(extract_tc_id(&packet), Some(0));
-    }
-
-    #[test]
-    fn extract_tc_id_too_short() {
-        // Packet shorter than TC_BYTE_OFFSET + 1
-        let packet = vec![0u8; 6];
-        assert_eq!(extract_tc_id(&packet), None);
-    }
-
-    #[test]
-    fn default_classifier_sps_for_tc0() {
-        assert!(default_sps_classifier(0));
-    }
-
-    #[test]
-    fn default_classifier_event_for_nonzero() {
-        assert!(!default_sps_classifier(1));
-        assert!(!default_sps_classifier(5));
-        assert!(!default_sps_classifier(63));
-    }
-}
+// Flow choice and priorities are tested in `super::cv2x_flow`.

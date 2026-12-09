@@ -26,6 +26,7 @@ use super::vam_coder::{
 use crate::btp::router::BTPRouterHandle;
 use crate::btp::service_access_point::BTPDataRequest;
 use crate::facilities::location_service::GpsFix;
+use crate::facilities::poti::KinematicState;
 use crate::geonet::gn_address::{GNAddress, M, MID, ST};
 use crate::geonet::service_access_point::{
     Area, CommonNH, CommunicationProfile, HeaderSubType, HeaderType, PacketTransportType,
@@ -103,6 +104,12 @@ impl Default for DeviceData {
 // ─── VAM builder ──────────────────────────────────────────────────────────────
 
 /// Build a complete [`Vam`] from a GPS fix and static device data.
+/// [`build_vam`] without low-frequency container, for tests.
+#[cfg(test)]
+pub(crate) fn build_vam_for_test(fix: &GpsFix, dd: &DeviceData) -> Vam {
+    build_vam(fix, dd, None)
+}
+
 fn build_vam(fix: &GpsFix, dd: &DeviceData, lf: Option<VruLowFrequencyContainer>) -> Vam {
     let gen_dt = generation_delta_time_now();
 
@@ -237,11 +244,53 @@ impl VAMTransmissionManagement {
     /// Implements the T_CheckVamGen timer loop. The thread drains GPS fixes
     /// from `gps_rx`, caching the latest, and evaluates VAM generation
     /// conditions every `T_CHECK_VAM_GEN_MS` milliseconds.
+    ///
+    /// VAMs are sent with GN traffic class `traffic_class` (TS 103 300-3 leaves
+    /// the priority to the PCI; the VRU service defaults to TC ID 0).
     pub fn spawn(
         btp_handle: BTPRouterHandle,
         coder: VamCoder,
         device_data: DeviceData,
+        traffic_class: TrafficClass,
         gps_rx: Receiver<GpsFix>,
+    ) {
+        Self::spawn_with(
+            btp_handle,
+            coder,
+            device_data,
+            traffic_class,
+            gps_rx,
+            |fix| (fix, None),
+        );
+    }
+
+    /// [`Self::spawn`] with the position and time from the PoTi entity (ETSI EN
+    /// 302 890-2 5.5.5): VAMs carry the reference position, time and 95 %
+    /// confidences of the states ([`super::vam_poti::apply_poti_state`]).
+    pub fn spawn_with_poti(
+        btp_handle: BTPRouterHandle,
+        coder: VamCoder,
+        device_data: DeviceData,
+        traffic_class: TrafficClass,
+        poti_rx: Receiver<KinematicState>,
+    ) {
+        Self::spawn_with(
+            btp_handle,
+            coder,
+            device_data,
+            traffic_class,
+            poti_rx,
+            |state| (super::vam_poti::fix_of(&state), Some(state)),
+        );
+    }
+
+    fn spawn_with<T: Send + 'static>(
+        btp_handle: BTPRouterHandle,
+        coder: VamCoder,
+        device_data: DeviceData,
+        traffic_class: TrafficClass,
+        input_rx: Receiver<T>,
+        to_input: fn(T) -> (GpsFix, Option<KinematicState>),
     ) {
         thread::spawn(move || {
             let t_gen_vam_ms: u64 = T_GEN_VAM_MIN_MS;
@@ -258,8 +307,8 @@ impl VAMTransmissionManagement {
             let mut last_lf_time: Option<Instant> = None;
             let mut is_first_vam = true;
 
-            // Cached GPS fix
-            let mut current_fix: Option<GpsFix> = None;
+            // Cached position input (fix, and the PoTi state it comes from)
+            let mut current: Option<(GpsFix, Option<KinematicState>)> = None;
 
             loop {
                 // Drain GPS fixes for T_CHECK_VAM_GEN_MS, then evaluate conditions
@@ -269,8 +318,8 @@ impl VAMTransmissionManagement {
                     if remaining.is_zero() {
                         break;
                     }
-                    match gps_rx.recv_timeout(remaining) {
-                        Ok(fix) => current_fix = Some(fix),
+                    match input_rx.recv_timeout(remaining) {
+                        Ok(input) => current = Some(to_input(input)),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             return;
@@ -278,8 +327,8 @@ impl VAMTransmissionManagement {
                     }
                 }
 
-                let fix = match current_fix {
-                    Some(ref f) => *f,
+                let (fix, poti_state) = match current {
+                    Some((f, ref s)) => (f, s.clone()),
                     None => continue,
                 };
 
@@ -324,7 +373,10 @@ impl VAMTransmissionManagement {
                     None
                 };
 
-                let vam = build_vam(&fix, &device_data, lf);
+                let mut vam = build_vam(&fix, &device_data, lf);
+                if let Some(state) = &poti_state {
+                    super::vam_poti::apply_poti_state(&mut vam, state);
+                }
 
                 if let Ok(data) = coder.encode(&vam) {
                     let req = BTPDataRequest {
@@ -351,11 +403,7 @@ impl VAMTransmissionManagement {
                             b: 0,
                             angle: 0,
                         },
-                        traffic_class: TrafficClass {
-                            scf: false,
-                            channel_offload: false,
-                            tc_id: 0,
-                        },
+                        traffic_class,
                         security_profile: SecurityProfile::VruAwarenessMessage,
                         its_aid: 638,
                         security_permissions: vec![],

@@ -52,11 +52,11 @@ use crate::geonet::service_access_point::{
 use crate::security::sn_sap::SecurityProfile;
 use rand::Rng;
 use rasn::prelude::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 // ─── Timing constants (ETSI TS 103 900 V2.3.1 §6.1.2) ───────────────────────
 
@@ -91,6 +91,12 @@ pub const TIMESTAMP_TOLERANCE_MS: u64 = 1;
 pub const T_GEN_CAM_SPECIAL_MS: u64 = 500;
 /// Very-low-frequency container minimum interval [ms].
 pub const T_GEN_CAM_VLF_MS: u64 = 10_000;
+
+/// Default GN TC ID of the CAMs: `pCamTrafficClass` of the C2C-CC Basic
+/// System Profile R1.6.8 (RS_BSP_292), AC_BE on ITS-G5 (ETSI TS 103 836-4-2
+/// Table 4) and PPPP 3 on LTE-V2X / NR-V2X (ETSI TS 103 836-4-3 Table 3).
+/// TS 103 900 leaves the priority to the PCI (§6.3).
+pub const P_CAM_TRAFFIC_CLASS_ID: u8 = 2;
 
 /// Station types that must include the Two-Wheeler extension container (§6.1.2):
 /// cyclist(2), moped(3), motorcycle(4).
@@ -358,10 +364,7 @@ impl CooperativeAwarenessMessage {
 
     /// Populate CAM fields with GPS fix / TPV data.
     pub fn fullfill_with_tpv_data(&mut self, fix: &GpsFix) {
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
+        let now_s = crate::security::time_service::unix_time_secs();
         self.fullfill_gen_delta_time_with_timestamp(now_s);
 
         let ref_pos = &mut self
@@ -395,6 +398,8 @@ impl CooperativeAwarenessMessage {
 pub struct PathEntry {
     pub lat: f64,
     pub lon: f64,
+    /// Unix ms of the position: its acquisition time when known, else the
+    /// CAM generation time.
     pub time_ms: u64,
 }
 
@@ -415,6 +420,9 @@ pub struct TransmissionState {
 
     pub path_history: Vec<PathEntry>,
     pub current_fix: Option<GpsFix>,
+    /// The latest PoTi state, when the position comes from the PoTi entity
+    /// ([`CAMTransmissionManagement::poti_callback`]).
+    pub current_state: Option<crate::facilities::poti::KinematicState>,
     pub last_cam_generation_delta_time: Option<GenerationDeltaTime>,
 }
 
@@ -516,6 +524,9 @@ pub struct CAMTransmissionManagement {
     pub active: Arc<AtomicBool>,
     /// Latest in-vehicle data (§5.2, §7.1).
     pub in_vehicle_data: Arc<Mutex<InVehicleData>>,
+    /// GN traffic class of the CAMs (encoded TC field); default TC ID
+    /// [`P_CAM_TRAFFIC_CLASS_ID`].
+    pub traffic_class: Arc<AtomicU8>,
 }
 
 impl CAMTransmissionManagement {
@@ -537,7 +548,21 @@ impl CAMTransmissionManagement {
             state: Arc::new(Mutex::new(TransmissionState::default())),
             active: Arc::new(AtomicBool::new(false)),
             in_vehicle_data: Arc::new(Mutex::new(InVehicleData::default())),
+            traffic_class: Arc::new(AtomicU8::new(
+                TrafficClass::with_tc_id(P_CAM_TRAFFIC_CLASS_ID).encode(),
+            )),
         }
+    }
+
+    /// Set the GN traffic class of the next CAMs (shared by all clones).
+    pub fn set_traffic_class(&self, traffic_class: TrafficClass) {
+        self.traffic_class
+            .store(traffic_class.encode(), Ordering::SeqCst);
+    }
+
+    /// GN traffic class of the CAMs.
+    pub fn traffic_class(&self) -> TrafficClass {
+        TrafficClass::decode(self.traffic_class.load(Ordering::SeqCst))
     }
 
     /// Update the latest in-vehicle data (§5.2, §7.1): the next CAM carries
@@ -636,6 +661,18 @@ impl CAMTransmissionManagement {
     pub fn location_service_callback(&self, fix: GpsFix) {
         if let Ok(mut st) = self.state.lock() {
             st.current_fix = Some(fix);
+            st.current_state = None;
+        }
+    }
+
+    /// Cache the latest PoTi state (ETSI EN 302 890-2 5.5.5): CAMs then carry its
+    /// reference position, time and 95 % confidences
+    /// ([`super::cam_poti::apply_poti_state`]). Replaces the deprecated
+    /// [`Self::location_service_callback`].
+    pub fn poti_callback(&self, state: crate::facilities::poti::KinematicState) {
+        if let Ok(mut st) = self.state.lock() {
+            st.current_fix = Some(super::cam_poti::fix_of(&state));
+            st.current_state = Some(state);
         }
     }
 
@@ -776,44 +813,65 @@ impl CAMTransmissionManagement {
         )
     }
 
-    /// Convert stored path history to a list of relative PathPoint entries (capped at 23).
+    /// The path history of the low frequency container (up to 23 points, newest
+    /// first): the positions of the previous CAMs as a CDD Path, the first point
+    /// relative to the reference position of this CAM (`current_fix`), each next
+    /// one to the previous point, with the travel times between them
+    /// ([`crate::facilities::poti::chained_path`]). Times are the positions'
+    /// acquisition times when known (`fix_time_ms`), else `now_ms`.
     pub fn get_path_history(&self, current_fix: &GpsFix, now_ms: u64) -> Vec<PathPoint> {
+        use crate::facilities::poti::{chained_path, ItsTimestamp, Waypoint};
         let st = match self.state.lock() {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-
-        let mut result = Vec::new();
-        for entry in st.path_history.iter().rev() {
-            let delta_lat = ((entry.lat - current_fix.latitude) * 1e7).round() as i32;
-            let delta_lon = ((entry.lon - current_fix.longitude) * 1e7).round() as i32;
-            if !(-131_071..=131_072).contains(&delta_lat) {
-                break;
-            }
-            if !(-131_071..=131_072).contains(&delta_lon) {
-                break;
-            }
-            let delta_time_10ms = ((now_ms.saturating_sub(entry.time_ms)) / 10).clamp(1, 65_534);
-            result.push(PathPoint::new(
-                DeltaReferencePosition::new(
-                    DeltaLatitude(delta_lat),
-                    DeltaLongitude(delta_lon),
-                    DeltaAltitude(12800), // unavailable
-                ),
-                Some(PathDeltaTime(Integer::from(delta_time_10ms as i128))),
-            ));
-            if result.len() >= 23 {
-                break;
-            }
-        }
-        result
+        // Only differences matter: a time before the ITS epoch (tests) is
+        // taken on a relative scale.
+        let waypoint = |lat: f64, lon: f64, ms: u64| Waypoint {
+            time: Some(
+                ItsTimestamp::from_unix_utc_micros(ms * 1_000)
+                    .unwrap_or_else(|_| ItsTimestamp::from_tai_micros(ms * 1_000)),
+            ),
+            latitude_deg: lat,
+            longitude_deg: lon,
+            altitude_m: None,
+        };
+        let reference = waypoint(
+            current_fix.latitude,
+            current_fix.longitude,
+            current_fix.fix_time_ms.unwrap_or(now_ms),
+        );
+        let history: Vec<Waypoint> = st
+            .path_history
+            .iter()
+            .rev()
+            .map(|e| waypoint(e.lat, e.lon, e.time_ms))
+            .collect();
+        chained_path(&reference, &history, 23, true)
+            .iter()
+            .map(|step| {
+                let ((dlat, dlon, dalt), dt) = step.to_cdd();
+                PathPoint::new(
+                    DeltaReferencePosition::new(
+                        DeltaLatitude(dlat),
+                        DeltaLongitude(dlon),
+                        DeltaAltitude(dalt),
+                    ),
+                    dt.map(|t| PathDeltaTime(Integer::from(i128::from(t)))),
+                )
+            })
+            .collect()
     }
 
     /// Evaluate CAM conditions and generate/send if either condition 1 or 2 is met.
     pub fn evaluate_and_maybe_send(&self, now_ms: u64) -> Option<Cam> {
-        let fix = {
+        let (fix, poti_state) = {
             let st = self.state.lock().ok()?;
-            st.current_fix?
+            (st.current_fix?, st.current_state.clone())
+        };
+        let send = |condition: u8| {
+            self.generate_and_send_cam_with(&fix, poti_state.as_ref(), now_ms, condition)
+                .ok()
         };
 
         let (last_time, t_gen_cam) = {
@@ -828,7 +886,7 @@ impl CAMTransmissionManagement {
         // First CAM after activation — send immediately; T_GenCam keeps its
         // default T_GenCamMax (condition 0: neither 1 nor 2).
         let Some(last_time) = last_time else {
-            return self.generate_and_send_cam(&fix, now_ms, 0).ok();
+            return send(0);
         };
 
         let elapsed_ms = now_ms
@@ -837,12 +895,12 @@ impl CAMTransmissionManagement {
 
         // Condition 1 (§6.1.2): elapsed ≥ T_GenCam_DCC AND dynamics changed
         if elapsed_ms >= t_gen_cam_dcc && self.check_dynamics(&fix) {
-            return self.generate_and_send_cam(&fix, now_ms, 1).ok();
+            return send(1);
         }
 
         // Condition 2 (§6.1.2): elapsed ≥ T_GenCam AND elapsed ≥ T_GenCam_DCC
         if elapsed_ms >= t_gen_cam && elapsed_ms >= t_gen_cam_dcc {
-            return self.generate_and_send_cam(&fix, now_ms, 2).ok();
+            return send(2);
         }
 
         None
@@ -852,6 +910,28 @@ impl CAMTransmissionManagement {
     pub fn generate_and_send_cam(
         &self,
         fix: &GpsFix,
+        now_ms: u64,
+        condition: u8,
+    ) -> Result<Cam, String> {
+        self.generate_and_send_cam_with(fix, None, now_ms, condition)
+    }
+
+    /// Build, encode and transmit a CAM from a PoTi state (EN 302 890-2 5.5.5):
+    /// reference position, time and 95 % confidences of the state.
+    pub fn generate_and_send_cam_from_state(
+        &self,
+        state: &crate::facilities::poti::KinematicState,
+        now_ms: u64,
+        condition: u8,
+    ) -> Result<Cam, String> {
+        let fix = super::cam_poti::fix_of(state);
+        self.generate_and_send_cam_with(&fix, Some(state), now_ms, condition)
+    }
+
+    fn generate_and_send_cam_with(
+        &self,
+        fix: &GpsFix,
+        poti_state: Option<&crate::facilities::poti::KinematicState>,
         now_ms: u64,
         condition: u8,
     ) -> Result<Cam, String> {
@@ -977,7 +1057,7 @@ impl CAMTransmissionManagement {
             Some(WrappedExtensionContainers(ext_vec))
         };
 
-        let cam = Cam::new(
+        let mut cam = Cam::new(
             cam_header(self.vehicle_data.station_id),
             CamPayload::new(
                 generation_delta_time_now(),
@@ -990,6 +1070,10 @@ impl CAMTransmissionManagement {
                 ),
             ),
         );
+
+        if let Some(state) = poti_state {
+            super::cam_poti::apply_poti_state(&mut cam, state);
+        }
 
         // Transmit (Annex B.2.5 — on encoding/transmission failure skip state update)
         self.send_cam(&cam)?;
@@ -1033,11 +1117,7 @@ impl CAMTransmissionManagement {
                 b: 0,
                 angle: 0,
             },
-            traffic_class: TrafficClass {
-                scf: false,
-                channel_offload: false,
-                tc_id: 0,
-            },
+            traffic_class: self.traffic_class(),
             security_profile: SecurityProfile::CooperativeAwarenessMessage,
             its_aid: 36,
             // Sender-side SSP check (clause 6.2.2.2): sign only with an AT
@@ -1099,7 +1179,7 @@ impl CAMTransmissionManagement {
             st.path_history.push(PathEntry {
                 lat: fix.latitude,
                 lon: fix.longitude,
-                time_ms: now_ms,
+                time_ms: fix.fix_time_ms.unwrap_or(now_ms),
             });
             if st.path_history.len() > 40 {
                 st.path_history.remove(0);
@@ -1155,10 +1235,7 @@ impl CAMTransmissionManagement {
                     }
                 }
 
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
+                let now_ms = crate::security::time_service::unix_time_ms();
 
                 let _ = ctm.evaluate_and_maybe_send(now_ms);
             }
@@ -1655,6 +1732,29 @@ mod tests {
         let pts = ctm.get_path_history(&fix2, 1_001_000);
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0].path_position.delta_latitude.0, 1000);
+        assert_eq!(
+            pts[0].path_delta_time,
+            Some(PathDeltaTime(Integer::from(100))),
+            "1 s"
+        );
+    }
+
+    /// Each PathPoint is relative to the previous one (CDD Path), not to the
+    /// current position: three CAMs 10 m apart give two steps of 10 m.
+    #[test]
+    fn test_path_history_is_chained() {
+        let ctm = make_test_ctm(None, None);
+        ctm.generate_and_send_cam(&make_test_fix(41.0002, 2.0, 0.0, 10.0), 1_000_000, 1)
+            .unwrap();
+        ctm.generate_and_send_cam(&make_test_fix(41.0001, 2.0, 0.0, 10.0), 1_001_000, 1)
+            .unwrap();
+        let pts = ctm.get_path_history(&make_test_fix(41.0, 2.0, 0.0, 10.0), 1_002_000);
+        let steps: Vec<(i32, Option<PathDeltaTime>)> = pts
+            .iter()
+            .map(|p| (p.path_position.delta_latitude.0, p.path_delta_time.clone()))
+            .collect();
+        let one_s = Some(PathDeltaTime(Integer::from(100)));
+        assert_eq!(steps, vec![(1000, one_s.clone()), (1000, one_s)]);
     }
 
     // ─── LDM integration test ────────────────────────────────────────────────

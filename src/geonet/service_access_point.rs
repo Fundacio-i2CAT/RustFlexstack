@@ -230,7 +230,29 @@ pub struct TrafficClass {
     pub tc_id: u8,
 }
 
+/// TC ID 0, no SCF, no channel offload: the traffic class of the facilities
+/// services unless configured otherwise.
+impl Default for TrafficClass {
+    fn default() -> Self {
+        TrafficClass {
+            scf: false,
+            channel_offload: false,
+            tc_id: 0,
+        }
+    }
+}
+
 impl TrafficClass {
+    /// A traffic class with TC ID `tc_id` (6 bits; ITS-G5: ETSI TS 103 836-4-2
+    /// Table 4 maps 0..3 to AC_VO, AC_VI, AC_BE, AC_BK), no SCF, no offload.
+    pub fn with_tc_id(tc_id: u8) -> Self {
+        TrafficClass {
+            scf: false,
+            channel_offload: false,
+            tc_id: tc_id & 0b0011_1111,
+        }
+    }
+
     pub fn encode(&self) -> u8 {
         let mut value: u8 = 0;
         if self.scf {
@@ -439,6 +461,20 @@ mod tests {
     }
 
     // ── TrafficClass ──────────────────────────────────────────────────
+
+    #[test]
+    fn traffic_class_with_tc_id() {
+        assert_eq!(
+            TrafficClass::with_tc_id(2),
+            TrafficClass {
+                scf: false,
+                channel_offload: false,
+                tc_id: 2
+            }
+        );
+        assert_eq!(TrafficClass::with_tc_id(65).tc_id, 1, "6 bits");
+        assert_eq!(TrafficClass::default(), TrafficClass::with_tc_id(0));
+    }
 
     #[test]
     fn traffic_class_encode_decode() {

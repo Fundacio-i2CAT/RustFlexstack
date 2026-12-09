@@ -54,16 +54,15 @@ pub fn its_ms_to_unix_ms(its_ms: u64) -> u64 {
     its_ms + ITS_EPOCH_MS
 }
 
-/// Return the current time as milliseconds since the ITS epoch (2004-01-01).
-/// Panics on platforms where `SystemTime::now()` is before the UNIX epoch
-/// (should never happen in practice).
+/// Return the current ITS time (TimestampIts: TAI milliseconds since the ITS
+/// epoch, leap seconds included, ETSI EN 302 890-2 5.4.5) from the stack's time
+/// source ([`crate::security::time_service`]). The same scale as the message
+/// timestamps (and as FlexStack's LDM).
 pub fn now_its_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX epoch")
-        .as_millis() as u64;
-    unix_ms.saturating_sub(ITS_EPOCH_MS)
+    crate::facilities::poti::ItsTimestamp::from_unix_utc_micros(
+        crate::security::time_service::unix_time_us(),
+    )
+    .map_or(0, |t| t.timestamp_its_millis())
 }
 
 /// Compute the great-circle distance in metres between two positions given as

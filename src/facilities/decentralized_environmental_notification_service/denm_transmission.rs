@@ -24,9 +24,10 @@ use super::denm_coder::{
     CauseCodeChoice, CauseCodeV2, DeltaAltitude, DeltaLatitude, DeltaLongitude,
     DeltaReferencePosition, DeltaTimeMilliSecondPositive, DeltaTimeSecond, Denm, DenmCoder,
     DenmPayload, HeadingValue, InformationQuality, Latitude, LocationContainer, Longitude,
-    ManagementContainer, Path, PathPoint, PosConfidenceEllipse, ReferencePosition, SemiAxisLength,
-    SequenceNumber, SituationContainer, Speed, SpeedConfidence, SpeedValue, StationId, StationType,
-    Traces, TrafficParticipantType, Wgs84Angle, Wgs84AngleConfidence, Wgs84AngleValue,
+    ManagementContainer, Path, PathDeltaTime, PathPoint, PosConfidenceEllipse, ReferencePosition,
+    SemiAxisLength, SequenceNumber, SituationContainer, Speed, SpeedConfidence, SpeedValue,
+    StationId, StationType, TimestampIts, Traces, TrafficParticipantType, Wgs84Angle,
+    Wgs84AngleConfidence, Wgs84AngleValue,
 };
 use crate::btp::router::BTPRouterHandle;
 use crate::btp::service_access_point::BTPDataRequest;
@@ -136,6 +137,74 @@ pub struct DENRequest {
     // ── Geo-broadcast radius ─────────────────────────────────────────────────
     /// Radius of the geo-broadcast circle in metres.
     pub relevance_radius_m: u32,
+
+    // ── PoTi data (ETSI EN 302 890-2 5.5.5) ──────────────────────────────────
+    /// Detection time of the event; `None`: the time of the request.
+    pub detection_time: Option<crate::facilities::poti::ItsTimestamp>,
+    /// 95 % confidences of the event position, altitude, speed and heading;
+    /// `None`: unavailable.
+    pub event_position_confidence: Option<crate::facilities::poti::PosConfidenceEllipse>,
+    pub event_altitude_confidence_m: Option<f64>,
+    pub event_speed_confidence_mps: Option<f64>,
+    pub event_heading_confidence_deg: Option<f64>,
+
+    // ── Detection zone (TS 103 831 6.1.3.3, Annex A; EN 302 890-2 5.4.4) ─────
+    /// The originating station's recent trajectory up to the detection, newest
+    /// first (absolute waypoints, e.g. [`super::DecentralizedEnvironmentalNotificationService`]'s
+    /// recorded history): the first path of `detectionZonesToEventPosition`,
+    /// relative to the event position and detection time. Empty: one point at
+    /// the event position.
+    pub trace: Vec<crate::facilities::poti::Waypoint>,
+}
+
+impl DENRequest {
+    /// A request for an event at the station's current position and time, from
+    /// its PoTi state (EN 302 890-2 5.5.5: the application asks PoTi for the
+    /// position and time to estimate the event position and detection time).
+    pub fn from_poti(
+        state: &crate::facilities::poti::KinematicState,
+        cause_code: CauseCodeChoice,
+    ) -> Self {
+        use crate::facilities::poti::units;
+        let c = &state.confidence;
+        DENRequest {
+            event_latitude: state.latitude_deg,
+            event_longitude: state.longitude_deg,
+            event_altitude_m: state.altitude_m.unwrap_or(0.0),
+            cause_code,
+            event_speed_raw: units::speed_value(state.horizontal_speed_mps),
+            event_heading_raw: units::wgs84_angle(state.heading_deg),
+            detection_time: Some(state.timestamp),
+            event_position_confidence: c.horizontal,
+            event_altitude_confidence_m: c.vertical_m,
+            event_speed_confidence_mps: c.speed_mps,
+            event_heading_confidence_deg: c.heading_deg,
+            ..DENRequest::default()
+        }
+    }
+}
+
+/// DENM AltitudeConfidence of a CDD code (0 … 15).
+fn altitude_confidence_of_code(code: u8) -> AltitudeConfidence {
+    use AltitudeConfidence::*;
+    match code {
+        0 => alt_000_01,
+        1 => alt_000_02,
+        2 => alt_000_05,
+        3 => alt_000_10,
+        4 => alt_000_20,
+        5 => alt_000_50,
+        6 => alt_001_00,
+        7 => alt_002_00,
+        8 => alt_005_00,
+        9 => alt_010_00,
+        10 => alt_020_00,
+        11 => alt_050_00,
+        12 => alt_100_00,
+        13 => alt_200_00,
+        14 => outOfRange,
+        _ => unavailable,
+    }
 }
 
 impl Default for DENRequest {
@@ -151,11 +220,63 @@ impl Default for DENRequest {
             denm_interval_ms: 1000,
             time_period_ms: 5000,
             relevance_radius_m: 1000,
+            detection_time: None,
+            event_position_confidence: None,
+            event_altitude_confidence_m: None,
+            event_speed_confidence_mps: None,
+            event_heading_confidence_deg: None,
+            trace: Vec::new(),
         }
     }
 }
 
 // ─── DENM builder ────────────────────────────────────────────────────────────
+
+/// Maximum points of a Path (CDD).
+const PATH_MAX_POINTS: usize = 40;
+
+/// The first path of `detectionZonesToEventPosition` (TS 103 831 6.1.3.3,
+/// Annex A) from the request's trajectory: relative to the event position at
+/// the detection time ([`crate::facilities::poti::chained_path`]).
+fn detection_zone(request: &DENRequest, detection_time: &TimestampIts) -> Vec<PathPoint> {
+    use crate::facilities::poti::{chained_path, ItsTimestamp, Waypoint};
+    let reference = Waypoint {
+        time: Some(ItsTimestamp::from_timestamp_its_millis(detection_time.0)),
+        latitude_deg: request.event_latitude,
+        longitude_deg: request.event_longitude,
+        altitude_m: None,
+    };
+    let points: Vec<Waypoint> = request
+        .trace
+        .iter()
+        .map(|w| Waypoint {
+            altitude_m: None,
+            ..*w
+        })
+        .collect();
+    let with_time = points.iter().all(|w| w.time.is_some());
+    let steps = chained_path(&reference, &points, PATH_MAX_POINTS, with_time);
+    if steps.is_empty() {
+        return vec![PathPoint::new(
+            DeltaReferencePosition::new(DeltaLatitude(0), DeltaLongitude(0), DeltaAltitude(12800)),
+            None,
+        )];
+    }
+    steps
+        .iter()
+        .map(|step| {
+            let ((dlat, dlon, dalt), dt) = step.to_cdd();
+            PathPoint::new(
+                DeltaReferencePosition::new(
+                    DeltaLatitude(dlat),
+                    DeltaLongitude(dlon),
+                    DeltaAltitude(dalt),
+                ),
+                dt.map(|t| PathDeltaTime(rasn::types::Integer::from(i128::from(t)))),
+            )
+        })
+        .collect()
+}
 
 /// Build a single [`Denm`] PDU from a [`DENRequest`] and vehicle data.
 pub fn build_denm(request: &DENRequest, vd: &VehicleData, seq_nr: u16) -> Denm {
@@ -167,26 +288,41 @@ pub fn build_denm(request: &DENRequest, vd: &VehicleData, seq_nr: u16) -> Denm {
         Longitude(
             ((request.event_longitude * 1e7).round() as i32).clamp(-1_800_000_000, 1_800_000_000),
         ),
-        PosConfidenceEllipse::new(
-            SemiAxisLength(4095), // unavailable
-            SemiAxisLength(4095), // unavailable
-            HeadingValue(3601),   // unavailable (uses HeadingValue in DENM)
-        ),
+        match request.event_position_confidence {
+            Some(e) => {
+                let (major, minor, orientation) = e.to_cdd();
+                PosConfidenceEllipse::new(
+                    SemiAxisLength(major),
+                    SemiAxisLength(minor),
+                    HeadingValue(orientation), // HeadingValue in DENM
+                )
+            }
+            None => PosConfidenceEllipse::new(
+                SemiAxisLength(4095), // unavailable
+                SemiAxisLength(4095), // unavailable
+                HeadingValue(3601),   // unavailable (uses HeadingValue in DENM)
+            ),
+        },
         Altitude::new(
             AltitudeValue(
                 ((request.event_altitude_m * 100.0).round() as i32).clamp(-100_000, 800_000),
             ),
-            AltitudeConfidence::unavailable,
+            altitude_confidence_of_code(crate::facilities::poti::units::altitude_confidence(
+                request.event_altitude_confidence_m,
+            )),
         ),
     );
+    let detection_time = request
+        .detection_time
+        .map_or_else(|| now.clone(), |t| TimestampIts(t.timestamp_its_millis()));
 
     let action_id = ActionId::new(StationId(vd.station_id), SequenceNumber(seq_nr));
 
     let management = ManagementContainer::new(
         action_id,
-        now.clone(), // detectionTime
-        now.clone(), // referenceTime
-        None,        // termination — active DENM
+        detection_time.clone(), // detectionTime
+        now.clone(),            // referenceTime
+        None,                   // termination — active DENM
         event_pos,
         None,                 // awarenessDistance
         None,                 // trafficDirection
@@ -208,26 +344,28 @@ pub fn build_denm(request: &DENRequest, vd: &VehicleData, seq_nr: u16) -> Denm {
     );
 
     // ── LocationContainer ─────────────────────────────────────────────────────
-    // A minimal detection zone: one path with one point at the event position
-    // delta (zero offset — the event is at the reference position).
-    let path_point = PathPoint::new(
-        DeltaReferencePosition::new(
-            DeltaLatitude(131072),  // 131072 = unavailable
-            DeltaLongitude(131072), // 131072 = unavailable
-            DeltaAltitude(12800),   // 12800  = unavailable
-        ),
-        None, // pathDeltaTime
-    );
-    let path = Path(rasn::types::SequenceOf::from(vec![path_point]));
+    // detectionZonesToEventPosition: the station's trajectory approaching the
+    // event, the point closest in time to the event first, relative to the event
+    // position, each next one relative to the previous point, all with travel
+    // times when the instants are known (TS 103 831 Annex A); without a
+    // trajectory, one point at the event position.
+    let path = Path(rasn::types::SequenceOf::from(detection_zone(
+        request,
+        &detection_time,
+    )));
     let traces = Traces(rasn::types::SequenceOf::from(vec![path]));
 
     let event_speed = Speed::new(
         SpeedValue(request.event_speed_raw.min(16_383)),
-        SpeedConfidence(127), // unavailable
+        SpeedConfidence(crate::facilities::poti::units::speed_confidence(
+            request.event_speed_confidence_mps,
+        )),
     );
     let event_heading = Wgs84Angle::new(
         Wgs84AngleValue(request.event_heading_raw.min(3601)),
-        Wgs84AngleConfidence(127), // unavailable
+        Wgs84AngleConfidence(crate::facilities::poti::units::heading_confidence(
+            request.event_heading_confidence_deg,
+        )),
     );
 
     let location = LocationContainer::new(
@@ -351,6 +489,7 @@ impl DENMTransmissionManagement {
     pub fn to_denm_request(&self, request: &DENRequest, repeat: bool) -> DenmRequest {
         let denm = build_denm(request, &self.vehicle_data, 0);
         let mut out = DenmRequest::new(denm.denm.management.event_position.clone());
+        out.detection_time = request.detection_time.map(|t| t.timestamp_its_millis());
         out.situation = denm.denm.situation;
         out.location = denm.denm.location;
         out.validity_duration = Some(if request.time_period_ms == 0 {
@@ -438,6 +577,76 @@ mod tests {
     use crate::geonet::service_access_point::GeoBroadcastHST;
     use std::time::Duration;
 
+    /// A DENM request from the PoTi state: event position, detection time and
+    /// 95 % confidences of the state (EN 302 890-2 5.5.5).
+    #[test]
+    fn denm_from_poti_state() {
+        use crate::facilities::poti::{
+            ItsTimestamp, KinematicState, PosConfidenceEllipse, StateConfidence, StationType,
+        };
+        let t = ItsTimestamp::parse_iso8601_utc("2026-11-30T10:00:00.250Z").unwrap();
+        let state = KinematicState {
+            timestamp: t,
+            measured_at: t,
+            station_type: StationType::PassengerCar,
+            latitude_deg: 41.3851,
+            longitude_deg: 2.1734,
+            altitude_m: Some(52.3),
+            horizontal_speed_mps: Some(13.89),
+            vertical_speed_mps: None,
+            heading_deg: Some(90.0),
+            confidence: StateConfidence {
+                horizontal: Some(PosConfidenceEllipse {
+                    semi_major_m: 3.2,
+                    semi_minor_m: 1.0,
+                    orientation_deg: 30.0,
+                }),
+                vertical_m: Some(3.0),
+                speed_mps: Some(0.3),
+                heading_deg: Some(1.5),
+            },
+            motion: Default::default(),
+            dead_reckoned_since: None,
+            ref_points: vec![],
+            unreliable: None,
+        };
+        let cause = CauseCodeChoice::accident2(AccidentSubCauseCode(3));
+        let request = DENRequest::from_poti(&state, cause);
+        let denm = build_denm(&request, &vehicle(7), 1);
+        let m = &denm.denm.management;
+        assert_eq!(m.detection_time.0, t.timestamp_its_millis());
+        assert_eq!(
+            (m.event_position.latitude.0, m.event_position.longitude.0),
+            (413_851_000, 21_734_000)
+        );
+        let e = &m.event_position.position_confidence_ellipse;
+        assert_eq!(
+            (
+                e.semi_major_confidence.0,
+                e.semi_minor_confidence.0,
+                e.semi_major_orientation.0
+            ),
+            (320, 100, 300)
+        );
+        assert_eq!(
+            m.event_position.altitude.altitude_confidence,
+            AltitudeConfidence::alt_005_00
+        );
+        let location = denm.denm.location.as_ref().unwrap();
+        let speed = location.event_speed.as_ref().unwrap();
+        assert_eq!((speed.speed_value.0, speed.speed_confidence.0), (1389, 30));
+        let heading = location.event_position_heading.as_ref().unwrap();
+        assert_eq!((heading.value.0, heading.confidence.0), (900, 15));
+        // Without PoTi data: the time of the request, unavailable confidences.
+        let plain = build_denm(&DENRequest::default(), &vehicle(7), 1);
+        let e = &plain
+            .denm
+            .management
+            .event_position
+            .position_confidence_ellipse;
+        assert_eq!(e.semi_major_confidence.0, 4095);
+    }
+
     fn vehicle(station_id: u32) -> VehicleData {
         VehicleData {
             station_id,
@@ -502,5 +711,73 @@ mod tests {
         // BTP-B header: destination port 2002 (0x07D2).
         assert_eq!(&gn_req.data[0..2], &[0x07, 0xD2]);
         assert_eq!(gn_req.its_aid, 37);
+    }
+
+    /// detectionZonesToEventPosition from the station's trajectory (TS 103 831
+    /// 6.1.3.3, Annex A): the point closest in time first, relative to the event
+    /// position and detection time, each next one relative to the previous point,
+    /// all with pathDeltaTime; without a trajectory, one point at the event.
+    #[test]
+    fn detection_zone_from_the_trajectory() {
+        use crate::facilities::poti::{geodesy::offset_position, ItsTimestamp, Waypoint};
+        let t0 = ItsTimestamp::parse_iso8601_utc("2026-12-01T10:00:10Z").unwrap();
+        let south = |m: f64, s_before: u64| {
+            let (lat, lon) = offset_position(41.3851, 2.1734, 0.0, -m);
+            Waypoint {
+                time: Some(ItsTimestamp::from_tai_micros(
+                    t0.tai_micros() - s_before * 1_000_000,
+                )),
+                latitude_deg: lat,
+                longitude_deg: lon,
+                altitude_m: Some(10.0),
+            }
+        };
+        let request = DENRequest {
+            event_latitude: 41.3851,
+            event_longitude: 2.1734,
+            detection_time: Some(t0),
+            trace: vec![south(10.0, 1), south(20.0, 2), south(30.0, 3)],
+            ..DENRequest::default()
+        };
+        let denm = build_denm(&request, &vehicle(7), 1);
+        let path = &denm
+            .denm
+            .location
+            .as_ref()
+            .unwrap()
+            .detection_zones_to_event_position
+            .0[0]
+            .0;
+        assert_eq!(path.len(), 3);
+        for p in path.iter() {
+            assert!(
+                (-901..=-897).contains(&p.path_position.delta_latitude.0),
+                "10 m South each step"
+            );
+            assert_eq!(p.path_position.delta_longitude.0, 0);
+            assert_eq!(
+                p.path_delta_time,
+                Some(PathDeltaTime(rasn::types::Integer::from(100))),
+                "1 s each step"
+            );
+        }
+        // No trajectory: one point at the event position (not "unavailable").
+        let denm = build_denm(&DENRequest::default(), &vehicle(7), 1);
+        let path = &denm
+            .denm
+            .location
+            .as_ref()
+            .unwrap()
+            .detection_zones_to_event_position
+            .0[0]
+            .0;
+        assert_eq!(path.len(), 1);
+        assert_eq!(
+            (
+                path[0].path_position.delta_latitude.0,
+                path[0].path_position.delta_longitude.0
+            ),
+            (0, 0)
+        );
     }
 }

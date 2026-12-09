@@ -20,7 +20,7 @@ use super::denm_transmission::{new_protocol, DenShared, VehicleData, DENM_BTP_PO
 use crate::btp::router::BTPRouterHandle;
 use crate::btp::service_access_point::BTPDataIndication;
 use crate::geonet::service_access_point::{HeaderSubType, HeaderType};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
@@ -53,25 +53,72 @@ impl DENMReceptionManagement {
         denm_tx: Option<Sender<Denm>>,
         events_tx: Option<Sender<ReceivedDenm>>,
     ) {
-        let (ind_tx, ind_rx) = mpsc::channel::<BTPDataIndication>();
-        btp_handle.register_port(DENM_BTP_PORT, ind_tx);
+        let reception = Self::register(btp_handle, coder, shared, denm_tx, events_tx);
         thread::spawn(move || {
-            while let Ok(indication) = ind_rx.recv() {
-                let Some(received) = process_indication(&coder, &shared, &indication) else {
-                    continue;
-                };
-                let mut delivered = false;
-                if let Some(tx) = &denm_tx {
-                    delivered |= tx.send(received.denm.clone()).is_ok();
-                }
-                if let Some(tx) = &events_tx {
-                    delivered |= tx.send(received).is_ok();
-                }
-                if !delivered && (denm_tx.is_some() || events_tx.is_some()) {
+            while let Ok(indication) = reception.ind_rx.recv() {
+                if !reception.handle(&indication) {
                     break; // every consumer is gone
                 }
             }
         });
+    }
+
+    /// Register on BTP port 2002 without a thread: the owner (discrete-event
+    /// simulation, tests) processes the received DENMs with
+    /// [`DenReception::process_pending`].
+    pub fn register(
+        btp_handle: BTPRouterHandle,
+        coder: DenmCoder,
+        shared: Arc<DenShared>,
+        denm_tx: Option<Sender<Denm>>,
+        events_tx: Option<Sender<ReceivedDenm>>,
+    ) -> DenReception {
+        let (ind_tx, ind_rx) = mpsc::channel::<BTPDataIndication>();
+        btp_handle.register_port(DENM_BTP_PORT, ind_tx);
+        DenReception {
+            ind_rx,
+            coder,
+            shared,
+            denm_tx,
+            events_tx,
+        }
+    }
+}
+
+/// DENM reception registered on BTP port 2002 ([`DENMReceptionManagement::register`]).
+pub struct DenReception {
+    ind_rx: Receiver<BTPDataIndication>,
+    coder: DenmCoder,
+    shared: Arc<DenShared>,
+    denm_tx: Option<Sender<Denm>>,
+    events_tx: Option<Sender<ReceivedDenm>>,
+}
+
+impl DenReception {
+    /// Process every DENM indication received so far (clause 8.4); returns how
+    /// many were processed.
+    pub fn process_pending(&self) -> usize {
+        let mut n = 0;
+        while let Ok(indication) = self.ind_rx.try_recv() {
+            self.handle(&indication);
+            n += 1;
+        }
+        n
+    }
+
+    /// Process one indication; `false` when every consumer is gone.
+    fn handle(&self, indication: &BTPDataIndication) -> bool {
+        let Some(received) = process_indication(&self.coder, &self.shared, indication) else {
+            return true;
+        };
+        let mut delivered = false;
+        if let Some(tx) = &self.denm_tx {
+            delivered |= tx.send(received.denm.clone()).is_ok();
+        }
+        if let Some(tx) = &self.events_tx {
+            delivered |= tx.send(received).is_ok();
+        }
+        delivered || (self.denm_tx.is_none() && self.events_tx.is_none())
     }
 }
 
@@ -104,11 +151,13 @@ pub fn process_indication(
     };
     let now = shared.now();
     let ssp_ok = ssp_consistent(indication.gn_permissions.as_deref(), &denm);
-    let outcome: ReceptionOutcome = shared
-        .protocol
-        .lock()
-        .unwrap()
-        .receive(&denm, now, area, ssp_ok);
+    let outcome: ReceptionOutcome = shared.protocol.lock().unwrap().receive_with_traffic_class(
+        &denm,
+        now,
+        area,
+        Some(indication.gn_traffic_class),
+        ssp_ok,
+    );
     shared.wakeup.notify_all();
     if !outcome.accepted {
         return None;

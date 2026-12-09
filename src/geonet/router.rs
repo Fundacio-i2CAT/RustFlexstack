@@ -54,6 +54,9 @@ use crate::security::verify_service::TrustListListener;
 /// packet, verified or not.
 pub type VerifyObserver = Box<dyn Fn(&[u8], &SNVerifyConfirm) + Send>;
 
+/// Mean Earth radius of the former spherical geometry, kept for the tests
+/// that place nodes with it (GN distances and areas now use WGS84).
+#[cfg(test)]
 const EARTH_RADIUS: f64 = 6371000.0;
 /// Octets of a Basic + Common + GUC Extended Header, used to size LS-buffered requests.
 const GUC_HEADERS_LENGTH: usize = 4 + 8 + 48;
@@ -153,6 +156,12 @@ pub enum RouterInput {
     /// received, the plain message and the verification results.
     VerifiedPacket(Vec<u8>, Vec<u8>, SecurityIndication),
     PositionVectorUpdate(LongPositionVector),
+    /// A PoTi state (NF-SAP, EN 302 890-2 Table 2): the router builds its ego
+    /// long position vector from it ([`Router::refresh_from_poti`]).
+    PotiUpdate(
+        crate::facilities::poti::NetworkPosition,
+        crate::facilities::poti::SecurityPosition,
+    ),
     /// Channel for GN-PDUs addressed to a next hop (see
     /// [`Router::set_unicast_sender`]).
     UnicastSender(Sender<(Vec<u8>, [u8; 6])>),
@@ -199,6 +208,9 @@ pub struct Router {
     pub mib: Mib,
     pub gn_address: GNAddress,
     pub ego_position_vector: LongPositionVector,
+    /// Altitude of the station (SF-SAP, EN 302 890-2 Table 3), for the
+    /// elevation of the security header's generationLocation.
+    pub ego_altitude_m: Option<f64>,
     pub sequence_number: u16,
     pub location_table: LocationTable,
 
@@ -287,6 +299,15 @@ impl RouterHandle {
             .send(RouterInput::PositionVectorUpdate(position_vector));
     }
 
+    /// [`Router::update_from_poti_state`] for a spawned router: pass every
+    /// state of the station's PoTi entity (NF-SAP and SF-SAP views).
+    pub fn update_from_poti(&self, state: &crate::facilities::poti::KinematicState) {
+        let _ = self.input_tx.send(RouterInput::PotiUpdate(
+            state.network_position(),
+            state.security_position(),
+        ));
+    }
+
     /// [`Router::set_unicast_sender`] for a spawned router.
     pub fn set_unicast_sender(&self, unicast_tx: Sender<(Vec<u8>, [u8; 6])>) {
         let _ = self.input_tx.send(RouterInput::UnicastSender(unicast_tx));
@@ -299,6 +320,51 @@ impl RouterHandle {
 
     pub fn shutdown(self) {
         let _ = self.input_tx.send(RouterInput::Shutdown);
+    }
+}
+
+/// A GN router without a thread ([`Router::driven`]).
+pub struct DrivenRouter {
+    pub router: Router,
+    input_rx: Receiver<RouterInput>,
+    stopped: bool,
+}
+
+impl DrivenRouter {
+    /// Process every input sent through the handle so far, in order, each
+    /// followed by the expired timers on the router clock (as the thread of
+    /// [`Router::spawn`] does); returns how many were processed. After a
+    /// shutdown every input is dropped.
+    pub fn process_pending(&mut self) -> usize {
+        let mut n = 0;
+        while let Ok(input) = self.input_rx.try_recv() {
+            if self.stopped {
+                continue;
+            }
+            n += 1;
+            self.stopped = !self.router.handle_input(input);
+            if !self.stopped {
+                self.tick();
+            }
+        }
+        n
+    }
+
+    /// Process the timers expired at the router clock's current time.
+    pub fn tick(&mut self) {
+        if !self.stopped {
+            let now = self.router.now();
+            self.router.tick(now);
+        }
+    }
+
+    /// Earliest pending timer, on the router clock (ms).
+    pub fn next_deadline(&self) -> Option<u64> {
+        if self.stopped {
+            None
+        } else {
+            self.router.next_deadline()
+        }
     }
 }
 
@@ -327,6 +393,7 @@ impl Router {
                 s: 0,
                 h: 0,
             },
+            ego_altitude_m: None,
             location_table: LocationTable::new(mib),
             sequence_number: 0,
             link_layer_tx,
@@ -465,34 +532,78 @@ impl Router {
                     Err(_) => break,
                 },
             };
-            match input {
-                Some(RouterInput::GNDataRequest(request)) => {
-                    let _ = self.gn_data_request(request);
+            if let Some(input) = input {
+                if !self.handle_input(input) {
+                    break;
                 }
-                Some(RouterInput::IncomingPacket(packet)) => {
-                    self.process_incoming(&packet, None);
-                }
-                Some(RouterInput::IncomingPacketFrom(packet, sender)) => {
-                    self.process_incoming(&packet, Some(sender));
-                }
-                Some(RouterInput::VerifiedPacket(packet, plain, security)) => {
-                    self.process_verified(&packet, &plain, security);
-                }
-                Some(RouterInput::PositionVectorUpdate(position_vector)) => {
-                    self.refresh_ego_position_vector(position_vector);
-                }
-                Some(RouterInput::UnicastSender(unicast_tx)) => {
-                    self.set_unicast_sender(unicast_tx);
-                }
-                Some(RouterInput::VerifyObserver(observer)) => {
-                    self.set_verify_observer(observer);
-                }
-                Some(RouterInput::Shutdown) => break,
-                None => {}
             }
             let now = self.now();
             self.tick(now);
         }
+    }
+
+    /// Apply one input; `false` on [`RouterInput::Shutdown`]. The timers are
+    /// not processed: call [`Router::tick`] afterwards, as the thread does.
+    pub fn handle_input(&mut self, input: RouterInput) -> bool {
+        match input {
+            RouterInput::GNDataRequest(request) => {
+                let _ = self.gn_data_request(request);
+            }
+            RouterInput::IncomingPacket(packet) => self.process_incoming(&packet, None),
+            RouterInput::IncomingPacketFrom(packet, sender) => {
+                self.process_incoming(&packet, Some(sender))
+            }
+            RouterInput::VerifiedPacket(packet, plain, security) => {
+                self.process_verified(&packet, &plain, security)
+            }
+            RouterInput::PositionVectorUpdate(position_vector) => {
+                self.refresh_ego_position_vector(position_vector)
+            }
+            RouterInput::PotiUpdate(network, security) => {
+                self.refresh_from_poti(&network);
+                self.refresh_security_position(&security);
+            }
+            RouterInput::UnicastSender(unicast_tx) => self.set_unicast_sender(unicast_tx),
+            RouterInput::VerifyObserver(observer) => self.set_verify_observer(observer),
+            RouterInput::Shutdown => return false,
+        }
+        true
+    }
+
+    /// A router driven by its owner instead of a thread (discrete-event
+    /// simulation, tests). What is sent through the returned handle waits until
+    /// [`DrivenRouter::process_pending`]; the timers run on the router clock
+    /// ([`Router::set_clock`]) when the owner calls [`DrivenRouter::tick`] at
+    /// [`Router::next_deadline`]. Packets for the link layer and indications for
+    /// BTP go to the returned receivers, as with [`Router::spawn`].
+    pub fn driven(
+        mib: Mib,
+        sign_service: Option<SignService>,
+        verify_backend: Option<EcdsaBackend>,
+        verify_cert_library: Option<CertificateLibrary>,
+    ) -> (
+        DrivenRouter,
+        RouterHandle,
+        Receiver<Vec<u8>>,
+        Receiver<GNDataIndication>,
+    ) {
+        let (input_tx, input_rx) = mpsc::channel::<RouterInput>();
+        let (link_layer_tx, link_layer_rx) = mpsc::channel::<Vec<u8>>();
+        let (btp_tx, btp_rx) = mpsc::channel::<GNDataIndication>();
+        let router = Router::new(
+            mib,
+            link_layer_tx,
+            btp_tx,
+            sign_service,
+            verify_backend,
+            verify_cert_library,
+        );
+        let driven = DrivenRouter {
+            router,
+            input_rx,
+            stopped: false,
+        };
+        (driven, RouterHandle { input_tx }, link_layer_rx, btp_rx)
     }
 
     // ------------------------------------------------------------------
@@ -1006,13 +1117,15 @@ impl Router {
     // GN data request — transmit path
     // ------------------------------------------------------------------
 
-    /// ThreeDLocation of the ego position for the security header
-    /// (elevation unavailable), also used to select a region-valid AT.
+    /// ThreeDLocation of the ego position for the security header (SF-SAP,
+    /// EN 302 890-2 Table 3), also used to select a region-valid AT. Elevation
+    /// per IEEE 1609.2-2016 from the PoTi altitude (the last known one); 0 m
+    /// above the ellipsoid before any.
     fn generation_location(&self) -> GenerationLocation {
         GenerationLocation {
             latitude: self.ego_position_vector.latitude as i32,
             longitude: self.ego_position_vector.longitude as i32,
-            elevation: 0xF000,
+            elevation: crate::facilities::poti::units::elevation_1609(self.ego_altitude_m),
         }
     }
 
@@ -2650,6 +2763,7 @@ impl Router {
     // Geometric helper functions
     // ------------------------------------------------------------------
 
+    #[cfg(test)]
     fn calculate_distance(coord1: (f64, f64), coord2: (f64, f64)) -> (f64, f64) {
         let (lat1, lon1) = coord1;
         let (lat2, lon2) = coord2;
@@ -2686,13 +2800,18 @@ impl Router {
     /// (x, y) in metres of a point in the frame of the area: centred on the
     /// area centre, x along the long side `a`, which is rotated by
     /// `area.angle` degrees clockwise from North (azimuth).
+    ///
+    /// East / North come from the local tangent plane at the area centre (ETSI
+    /// EN 302 931, recommended by EN 302 890-2 5.4.4).
     fn area_coordinates(area: &Area, lat: u32, lon: u32) -> (f64, f64) {
-        let lat_c = (area.latitude as i32 as f64 / 1e7).to_radians();
-        let lon_c = (area.longitude as i32 as f64 / 1e7).to_radians();
-        let lat_p = (lat as i32 as f64 / 1e7).to_radians();
-        let lon_p = (lon as i32 as f64 / 1e7).to_radians();
-        let north = EARTH_RADIUS * (lat_p - lat_c);
-        let east = EARTH_RADIUS * (lon_p - lon_c) * ((lat_p + lat_c) / 2.0).cos();
+        let (east, north, _) = crate::facilities::poti::geodesy::local_tangent_plane(
+            (
+                area.latitude as i32 as f64 / 1e7,
+                area.longitude as i32 as f64 / 1e7,
+                0.0,
+            ),
+            (lat as i32 as f64 / 1e7, lon as i32 as f64 / 1e7, 0.0),
+        );
         let theta = (area.angle as f64).to_radians();
         (
             north * theta.cos() + east * theta.sin(),
@@ -2753,11 +2872,15 @@ impl Router {
         }
     }
 
+    /// Distance (m) between two positions in 1/10 µdeg, on the WGS84 ellipsoid
+    /// (PoTi relative position, ETSI EN 302 890-2 6.3.3.1: better than 0,55 %).
     fn distance_m(lat1: i32, lon1: i32, lat2: i32, lon2: i32) -> f64 {
-        let c1 = (lat1 as f64 / 10_000_000.0, lon1 as f64 / 10_000_000.0);
-        let c2 = (lat2 as f64 / 10_000_000.0, lon2 as f64 / 10_000_000.0);
-        let (dx, dy) = Router::calculate_distance(c1, c2);
-        (dx * dx + dy * dy).sqrt()
+        crate::facilities::poti::geodesy::distance_m(
+            f64::from(lat1) / 1e7,
+            f64::from(lon1) / 1e7,
+            f64::from(lat2) / 1e7,
+            f64::from(lon2) / 1e7,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -2805,6 +2928,36 @@ impl Router {
         if let Some(callback) = &self.address_change_callback {
             callback(new_addr);
         }
+    }
+
+    /// Refresh the ego position from a PoTi state: NF-SAP (long position
+    /// vector) and SF-SAP (altitude for the security header) views.
+    pub fn update_from_poti_state(&mut self, state: &crate::facilities::poti::KinematicState) {
+        self.refresh_from_poti(&state.network_position());
+        self.refresh_security_position(&state.security_position());
+    }
+
+    /// Altitude for the security header's generationLocation (SF-SAP, ETSI EN
+    /// 302 890-2 Table 3). A position without altitude (2D fix) keeps the last
+    /// known one: IEEE 1609.2-2016 has no "unknown" Elevation.
+    pub fn refresh_security_position(
+        &mut self,
+        position: &crate::facilities::poti::SecurityPosition,
+    ) {
+        if position.altitude_m.is_some() {
+            self.ego_altitude_m = position.altitude_m;
+        }
+    }
+
+    /// Refresh the ego long position vector from the PoTi NF-SAP data (ETSI EN
+    /// 302 890-2 Table 2), with the PAI of this router's `itsGnPaiInterval`.
+    pub fn refresh_from_poti(&mut self, position: &crate::facilities::poti::NetworkPosition) {
+        let lpv = LongPositionVector::from_poti(
+            position,
+            self.gn_address,
+            f64::from(self.mib.itsGnPaiInterval),
+        );
+        self.refresh_ego_position_vector(lpv);
     }
 
     pub fn refresh_ego_position_vector(&mut self, position_vector: LongPositionVector) {
@@ -3010,6 +3163,86 @@ mod tests {
         let (x, y) = Router::calculate_distance((41.552, 2.134), (41.552, 2.134));
         assert!(x.abs() < 0.01);
         assert!(y.abs() < 0.01);
+    }
+
+    /// The router builds its ego LPV from a PoTi state with its own MIB (EN 302 890-2 5.5.2).
+    #[test]
+    fn refresh_from_poti_uses_mib() {
+        use crate::facilities::poti::{ItsTimestamp, NetworkPosition, PosConfidenceEllipse};
+        let (mut router, _, _) = make_router();
+        let mut p = NetworkPosition {
+            timestamp: ItsTimestamp::from_tai_micros(720_000_000_123_000),
+            latitude_deg: 41.3851,
+            longitude_deg: 2.1734,
+            horizontal: Some(PosConfidenceEllipse::circle(10.0)),
+            speed_mps: Some(5.0),
+            heading_deg: Some(45.0),
+            reliable: true,
+        };
+        router.refresh_from_poti(&p);
+        let ego = &router.ego_position_vector;
+        assert_eq!(ego.gn_addr, router.gn_address);
+        assert_eq!(ego.latitude as i32, 413_851_000);
+        assert_eq!(ego.tst.millis(), (720_000_000_123u64 & 0xFFFF_FFFF) as u32);
+        assert!(ego.pai, "10 m < 80 / 2");
+        router.mib.itsGnPaiInterval = 16;
+        router.refresh_from_poti(&p);
+        assert!(!router.ego_position_vector.pai, "10 m ≥ 16 / 2");
+        p.reliable = false;
+        router.mib.itsGnPaiInterval = 80;
+        router.refresh_from_poti(&p);
+        assert!(!router.ego_position_vector.pai);
+    }
+
+    /// GN distances on the WGS84 ellipsoid (EN 302 890-2 6.3.3.1):
+    /// 0,01° of latitude at the equator is 1105,7428 m (GeographicLib); the
+    /// former sphere of 6 371 km gave 1111,95 m (+0,56 %).
+    #[test]
+    fn gn_distance_wgs84() {
+        let d = Router::distance_m(0, 0, 100_000, 0);
+        assert!((d - 1105.7428).abs() / 1105.7428 < 1e-4, "{d}");
+    }
+
+    /// A PoTi state refreshes both the LPV (NF-SAP) and the security header's
+    /// generationLocation, elevation per IEEE 1609.2-2016 (SF-SAP, EN 302 890-2 5.5.4).
+    #[test]
+    fn generation_location_from_poti() {
+        use crate::facilities::poti::{ItsTimestamp, KinematicState, StateConfidence, StationType};
+        let (mut router, _, _) = make_router();
+        assert_eq!(
+            router.generation_location().elevation,
+            4095,
+            "no altitude yet: 0 m (HAE)"
+        );
+        let t = ItsTimestamp::from_tai_micros(720_000_000_000_000);
+        let state = KinematicState {
+            timestamp: t,
+            measured_at: t,
+            station_type: StationType::PassengerCar,
+            latitude_deg: 41.3851,
+            longitude_deg: 2.1734,
+            altitude_m: Some(52.3),
+            horizontal_speed_mps: Some(10.0),
+            vertical_speed_mps: None,
+            heading_deg: Some(0.0),
+            confidence: StateConfidence::default(),
+            motion: Default::default(),
+            dead_reckoned_since: None,
+            ref_points: vec![],
+            unreliable: None,
+        };
+        router.update_from_poti_state(&state);
+        let g = router.generation_location();
+        assert_eq!(
+            (g.latitude, g.longitude, g.elevation),
+            (413_851_000, 21_734_000, 4618)
+        );
+        assert_eq!(router.ego_position_vector.latitude as i32, 413_851_000);
+        // A 2D fix (no altitude) keeps the last known elevation.
+        let mut flat = state.clone();
+        flat.altitude_m = None;
+        router.update_from_poti_state(&flat);
+        assert_eq!(router.generation_location().elevation, 4618);
     }
 
     #[test]
@@ -3490,6 +3723,52 @@ mod forwarding_tests {
             assert_eq!(de.latitude, north(300.0));
         }
         assert_eq!(f.router.next_deadline(), None);
+    }
+
+    /// A driven router (no thread) processes handle inputs only on
+    /// `process_pending` and fires its timers only when its owner's clock
+    /// reaches `next_deadline`: GBC source with CBF (Annex F.3), whose
+    /// rebroadcast is due at itsGnCbfMaxTime.
+    #[test]
+    fn driven_router_inputs_and_timers_on_the_owner_clock() {
+        let (mut driven, handle, ll_rx, _btp_rx) = Router::driven(Mib::new(), None, None, None);
+        let clock = Arc::new(AtomicU64::new(5_000));
+        let c = Arc::clone(&clock);
+        driven
+            .router
+            .set_clock(Box::new(move || c.load(Ordering::SeqCst)));
+        driven.router.beacon_deadline = None;
+        driven.router.ego_position_vector.latitude = EGO_LAT as u32;
+        driven.router.ego_position_vector.longitude = EGO_LON as u32;
+        driven.router.ego_position_vector.pai = true;
+
+        handle.send_gn_data_request(gbc_request());
+        assert!(ll_rx.try_recv().is_err(), "nothing before process_pending");
+        assert_eq!(driven.process_pending(), 1);
+        assert_eq!(ll_rx.try_iter().count(), 1, "GBC sent");
+        let to_max = Mib::new().itsGnCbfMaxTime as u64;
+        assert_eq!(driven.next_deadline(), Some(5_000 + to_max));
+
+        driven.tick();
+        assert!(ll_rx.try_recv().is_err(), "timer not due at 5 000 ms");
+        clock.store(5_000 + to_max, Ordering::SeqCst);
+        driven.tick();
+        assert_eq!(
+            ll_rx.try_iter().count(),
+            1,
+            "CBF rebroadcast at the deadline"
+        );
+        assert_eq!(driven.next_deadline(), None);
+
+        handle.shutdown();
+        assert_eq!(driven.process_pending(), 1);
+        handle_after_shutdown_is_ignored(&mut driven);
+    }
+
+    fn handle_after_shutdown_is_ignored(driven: &mut DrivenRouter) {
+        assert_eq!(driven.next_deadline(), None);
+        driven.tick();
+        assert_eq!(driven.process_pending(), 0);
     }
 
     #[test]
