@@ -1,0 +1,23 @@
+# v2x_cli_cv2x: a passenger car sending CAMs on the SPS flow from the positions
+# of gpsd, the station clock disciplined by gpsd itself (no chrony on the
+# unit).
+#
+#   ./v2x_cli_cv2x --config cv2x_cam_gpsd.toml
+
+[send]
+message = "cam"
+
+[security]
+mode = "static"
+at = 1
+
+[position]
+source = "gpsd"
+
+[time]
+clock = "gnss"
+
+[cv2x]
+# One reservation per CAM period, sized for the largest CAM the stack sends.
+sps_periodicity_ms = 100
+sps_reserved_bytes = 522

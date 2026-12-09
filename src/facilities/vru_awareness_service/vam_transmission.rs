@@ -49,6 +49,12 @@ pub const T_CHECK_VAM_GEN_MS: u64 = T_GEN_VAM_MIN_MS;
 pub const T_GEN_VAM_DCC_MS: u64 = T_GEN_VAM_MIN_MS;
 /// T_GenVam_LFMin [ms]: minimum interval between LF container inclusions.
 pub const T_GEN_VAM_LF_MIN_MS: u64 = 2_000;
+/// Default GN TC ID of the VAMs: the class of the CAMs
+/// ([`P_CAM_TRAFFIC_CLASS_ID`](crate::facilities::ca_basic_service::P_CAM_TRAFFIC_CLASS_ID)),
+/// both being periodic awareness messages: AC_BE on ITS-G5 (ETSI TS 103 836-4-2
+/// Table 4) and PPPP 3 on LTE-V2X / NR-V2X (ETSI TS 103 836-4-3 Table 3).
+/// TS 103 300-3 leaves the priority to the PCI.
+pub const P_VAM_TRAFFIC_CLASS_ID: u8 = crate::facilities::ca_basic_service::P_CAM_TRAFFIC_CLASS_ID;
 
 // ─── Triggering thresholds (Table 17, clause 6.4) ────────────────────────────
 
@@ -246,7 +252,8 @@ impl VAMTransmissionManagement {
     /// conditions every `T_CHECK_VAM_GEN_MS` milliseconds.
     ///
     /// VAMs are sent with GN traffic class `traffic_class` (TS 103 300-3 leaves
-    /// the priority to the PCI; the VRU service defaults to TC ID 0).
+    /// the priority to the PCI; the VRU service defaults to
+    /// [`P_VAM_TRAFFIC_CLASS_ID`], the class of the CAMs).
     pub fn spawn(
         btp_handle: BTPRouterHandle,
         coder: VamCoder,

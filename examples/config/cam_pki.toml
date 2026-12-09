@@ -1,0 +1,21 @@
+# v2x_cli: CAMs signed with an Authorization Ticket from an ETSI TS 102 941
+# PKI. The first run creates the canonical key, prints the command that
+# registers it with the EA and stops (exit 2); register it, then run again.
+#
+#   sudo cargo run --example v2x_cli -- --config examples/config/cam_pki.toml
+
+[link]
+interface = "eth0"
+
+[send]
+message = "cam"
+
+[security]
+mode = "pki"
+certs_dir = "certs"
+
+[security.pki]
+ea_url = "http://localhost:8080/ea/v1/enrolment"
+aa_url = "http://localhost:8081/aa/v1/authorization"
+# canonical_key = "certs/canonical_key.pem"
+# its_id = "0011223344556677"

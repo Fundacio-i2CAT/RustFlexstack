@@ -1,0 +1,24 @@
+# v2x_cli: a cyclist sending VAMs from the positions of gpsd, the host clock
+# disciplined by chrony (EN 302 890-2 6.3.4).
+#
+#   sudo cargo run --example v2x_cli -- --config examples/config/vam_gpsd.toml
+
+[station]
+type = "cyclist"
+
+[link]
+interface = "wlan0"
+
+[send]
+message = "vam"
+
+[position]
+source = "gpsd"
+gpsd = "127.0.0.1:2947"
+# gpsd error estimates × gpsd_scale are 95 % per-axis values (gpsd_error_calibration).
+gpsd_scale = 1.0
+# GNSS antenna in the bounding box: x forward from the front, y left, z up (m).
+antenna = [0.9, 0.0, 1.1]
+
+[time]
+clock = "chrony"

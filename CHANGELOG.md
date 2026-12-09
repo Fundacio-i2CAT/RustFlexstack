@@ -127,13 +127,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain), `--denm-ssp HEX` / `--no-denm-ssp`. ATs carry a DENM BitmapSsp granting every cause code
   (ETSI TS 103 831 Table 10, `02FFFFFFFC`), without which the sign service refuses DENMs with a cause
   code.
+- **Configuration files for `v2x_cli` and `v2x_cli_cv2x`** (TOML, `--config <FILE>`). Precedence:
+  defaults < file < flags; every flag keeps its meaning and has a key in the file (shown in
+  `--help`). Beyond the flags, the file sets the station type, `station_id`, MAC address and
+  size; the LDM radius; GeoNetworking MIB values (beacon timer, PAI interval, default hop limit
+  and packet lifetime, maximum geo-area size, minimum repetition interval); the GN traffic class
+  of CAMs, VAMs and DENMs; the PoTi limits (`PotiConfig`); DEN Keep-Alive Forwarding; the CAM
+  exterior lights; and, on C-V2X, the CAM SPS period and size, its priority following the CAM
+  traffic class. Unknown keys and invalid combinations are errors. `--print-config` prints the
+  resulting configuration as TOML. Ready-made stations in `examples/config/`;
+  `all_options.toml` lists every key at its default.
+- Fixed position source for the CLIs: `position.source = "static"` (`--static LAT,LON[,ALT]`),
+  PoTi fed by `StaticSource` at 10 Hz, with the optional survey uncertainty.
 
 ### Changed
-- CAMs default to GN TC ID 2 (`P_CAM_TRAFFIC_CLASS_ID`), `pCamTrafficClass` of the C2C-CC Basic
-  System Profile R1.6.8 (RS_BSP_292): AC_BE on ITS-G5 (ETSI TS 103 836-4-2 Table 4), PPPP 3 on
-  C-V2X (TS 103 836-4-3 Table 3). Before: TC 0 (AC_VO, PPPP 1), the most urgent class, which the
-  profile leaves to dangerous-situation DENMs. VAMs and DENMs keep TC 0 by default. The C-V2X CAM
-  reservation follows (`Cv2xSpsConfig::default()`, `cv2x_flow::CAM_TRAFFIC_CLASS_ID` = 2).
+- CAMs and VAMs default to GN TC ID 2 (`P_CAM_TRAFFIC_CLASS_ID`, `P_VAM_TRAFFIC_CLASS_ID`),
+  `pCamTrafficClass` of the C2C-CC Basic System Profile R1.6.8 (RS_BSP_292), both being periodic
+  awareness messages: AC_BE on ITS-G5 (ETSI TS 103 836-4-2 Table 4), PPPP 3 on C-V2X
+  (TS 103 836-4-3 Table 3). Before: TC 0 (AC_VO, PPPP 1), the most urgent class, which the profile
+  leaves to dangerous-situation DENMs. DENMs keep TC 0 by default. The C-V2X CAM reservation
+  follows (`Cv2xSpsConfig::default()`, `cv2x_flow::CAM_TRAFFIC_CLASS_ID` = 2); VAMs stay on the
+  event flow, now at PPPP 3. Mirrored in FlexStack.
 - DEN Keep-Alive Forwarding forwards with the GN traffic class of the received packet
   (`DenProtocol::receive_with_traffic_class`), the default when unknown. Before: TC 0.
 - GeoNetworking distances and area function F on WGS84 (ellipsoidal distance, exact local tangent
@@ -149,6 +163,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `at<k>.cert` is loaded as a known peer AT. Before: 1 or 2.
 - The C-V2X wrapper (`cv2x_ffi/cv2x_wrapper.{h,cpp}`) is shared with the C-V2X link layer library of
   FlexStack, which uses the same firmware detection.
+- `v2x_cli` and `v2x_cli_cv2x` share their code (`examples/common/`); `v2x_cli_cv2x` gains
+  `--canonical-key` / `--its-id`, the canonical key pair flow of `v2x_cli` and its default EA /
+  AA access points (`/ea/v1/enrolment`, `/aa/v1/authorization`). Before, it registered with an
+  itsId derived from the MAC address and posted to the server roots.
+- The CAMs of the CLIs carry the station type and size (passenger car, 4.5 m × 1.8 m by
+  default). Before: stationType unknown (0) and the vehicle length and width unavailable.
+- The CLIs reject a roadside unit sending CAMs (no RSU container in the CA basic service), VAMs
+  from a station that is not a VRU, and `--clock-accuracy-ms` with `--chrony` or `--gnss-clock`.
 
 ### Deprecated
 - `GpsFix`, `LocationService` and `GpsdLocationService`: use PoTi (`TpvSource`, `poti::gpsd`). They

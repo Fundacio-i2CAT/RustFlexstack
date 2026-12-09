@@ -45,7 +45,7 @@ pub mod vam_transmission;
 
 pub use vam_coder::{Vam, VamCoder};
 pub use vam_reception::VAMReceptionManagement;
-pub use vam_transmission::{DeviceData, VAMTransmissionManagement};
+pub use vam_transmission::{DeviceData, VAMTransmissionManagement, P_VAM_TRAFFIC_CLASS_ID};
 
 use crate::btp::router::BTPRouterHandle;
 use crate::facilities::location_service::GpsFix;
@@ -62,7 +62,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 pub struct VruAwarenessService {
     btp_handle: BTPRouterHandle,
     device_data: DeviceData,
-    /// GN traffic class of the VAMs (default TC ID 0).
+    /// GN traffic class of the VAMs (default [`P_VAM_TRAFFIC_CLASS_ID`], the
+    /// class of the CAMs).
     traffic_class: TrafficClass,
     /// Reception management writes decoded VAMs into this sender.
     vam_tx: Sender<Vam>,
@@ -79,7 +80,7 @@ impl VruAwarenessService {
         let svc = VruAwarenessService {
             btp_handle,
             device_data,
-            traffic_class: TrafficClass::default(),
+            traffic_class: TrafficClass::with_tc_id(P_VAM_TRAFFIC_CLASS_ID),
             vam_tx,
         };
         (svc, vam_rx)
@@ -135,7 +136,8 @@ mod tests {
     use crate::geonet::mib::Mib;
     use std::time::Duration;
 
-    /// VAMs carry the configured GN traffic class (default TC ID 0).
+    /// VAMs carry the configured GN traffic class; by default the class of the
+    /// CAMs (TC ID 2).
     #[test]
     fn vams_carry_the_configured_traffic_class() {
         for tc in [None, Some(TrafficClass::with_tc_id(3))] {
@@ -158,7 +160,13 @@ mod tests {
                 .recv_timeout(Duration::from_secs(3))
                 .expect("first VAM");
             assert_eq!(request.traffic_class, expected);
-            assert_eq!(expected.tc_id, tc.map_or(0, |t| t.tc_id));
+            assert_eq!(
+                expected.tc_id,
+                tc.map_or(
+                    crate::facilities::ca_basic_service::P_CAM_TRAFFIC_CLASS_ID,
+                    |t| t.tc_id
+                )
+            );
             drop(fix_tx); // the transmission thread ends
         }
     }

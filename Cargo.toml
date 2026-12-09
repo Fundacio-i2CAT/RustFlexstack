@@ -33,6 +33,12 @@ ccm = "0.5"
 hmac = "0.12"
 ureq = "2"
 
+# Configuration files of the example stations (v2x_cli, v2x_cli_cv2x); not
+# dependencies of the library.
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
 [build-dependencies]
 cc = { version = "1", optional = true }
 

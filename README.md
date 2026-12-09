@@ -66,12 +66,27 @@ sudo cargo run --example v2x_cli -- --iface eth0 --send cam
 sudo cargo run --example v2x_cli -- --iface eth0 --send cam --security
 sudo cargo run --example v2x_cli -- --iface eth0 --send cam --gpsd
 
+# The same CLI configured by a TOML file; flags override the file
+sudo cargo run --example v2x_cli -- --config examples/config/cam_static_security.toml --iface eth1
+cargo run --example v2x_cli -- --config examples/config/rsu_static.toml --print-config
+
 # DENM sender/receiver
 cargo run --example denm_sender_receiver
 
 # Generate ECDSA certificate chain (needed for --security)
 cargo run --example generate_certificate_chain
 ```
+
+`v2x_cli` and `v2x_cli_cv2x` read the same configuration: defaults, then the
+`--config` file, then the flags. Every flag has a key in the file (shown in
+`--help`); the file also sets what has no flag: station type, identifier, MAC
+address and size, a fixed position (`position.source = "static"`), the LDM
+radius, GeoNetworking MIB values, the GN traffic class per service, the PoTi
+limits, DEN Keep-Alive Forwarding, the CAM exterior lights and, on C-V2X, the
+CAM SPS reservation. Unknown keys and invalid combinations are errors.
+[`examples/config/all_options.toml`](examples/config/all_options.toml) lists
+every key at its default; the other files in `examples/config/` are ready-made
+stations.
 
 ### Cross-compilation for aarch64
 

@@ -1,0 +1,22 @@
+# v2x_cli: a passenger car sending signed CAMs (ETSI TS 103 097) along a
+# simulated track, with the certificates of generate_certificate_chain:
+#
+#   cargo run --example generate_certificate_chain -- --ats 2
+#   sudo cargo run --example v2x_cli -- --config examples/config/cam_static_security.toml
+#
+# A second station on the same link: the same file with `--at 2`.
+
+[link]
+interface = "eth0"
+
+[send]
+message = "cam"
+
+[security]
+mode = "static"
+certs_dir = "certs"
+at = 1
+
+[position.simulated]
+lat = 41.552
+lon = 2.134
