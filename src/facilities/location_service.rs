@@ -3,6 +3,11 @@
 
 //! Location Service — GPS fix publisher.
 //!
+//! **Deprecated**: position and time now come from the
+//! PoTi entity ([`crate::facilities::poti`], ETSI EN 302 890-2), which adds
+//! the reference position, 95 % confidences and reliability. `GpsFix` /
+//! `LocationService` remain as adapters and will be removed in a later version.
+//!
 //! Mirrors `FlexStack/src/flexstack/utils/location_service.py`.
 //!
 //! [`LocationService`] acts as a fan-out hub: a GPS driver (GPSD thread,
@@ -66,8 +71,9 @@ pub struct GpsFix {
     pub speed_mps: f64,
     /// Track / heading in decimal degrees (0 = North, clockwise).
     pub heading_deg: f64,
-    /// Position Accuracy Indicator — `true` when the position fix is
-    /// considered accurate (≤ 4 m, ETSI EN 302 636-4-1 §9.2.2.2).
+    /// Position Accuracy Indicator of ETSI EN 302 636-4-1: `true` when the
+    /// semi-major axis of the 95 % position confidence ellipse is below
+    /// `itsGnPaiInterval / 2` (40 m with the default MIB).
     pub pai: bool,
     /// UTC time of the position acquisition in ms since the Unix epoch (the
     /// gpsd TPV `time`); the GN position vector TST is set from it (ETSI TS

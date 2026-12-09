@@ -19,10 +19,10 @@ pub use super::denm_bindings::etsi_its_cdd::{
     AccidentSubCauseCode, ActionId, Altitude, AltitudeConfidence, AltitudeValue, CauseCodeChoice,
     CauseCodeV2, DeltaAltitude, DeltaLatitude, DeltaLongitude, DeltaReferencePosition,
     DeltaTimeMilliSecondPositive, DeltaTimeSecond, HeadingValue, InformationQuality, ItsPduHeader,
-    Latitude, Longitude, MessageId, OrdinalNumber1B, Path, PathPoint, PosConfidenceEllipse,
-    ReferencePosition, SemiAxisLength, SequenceNumber, Speed, SpeedConfidence, SpeedValue,
-    StationId, StationType, SubCauseCodeType, TimestampIts, Traces, TrafficParticipantType,
-    Wgs84Angle, Wgs84AngleConfidence, Wgs84AngleValue,
+    Latitude, Longitude, MessageId, OrdinalNumber1B, Path, PathDeltaTime, PathPoint,
+    PosConfidenceEllipse, ReferencePosition, SemiAxisLength, SequenceNumber, Speed,
+    SpeedConfidence, SpeedValue, StationId, StationType, SubCauseCodeType, TimestampIts, Traces,
+    TrafficParticipantType, Wgs84Angle, Wgs84AngleConfidence, Wgs84AngleValue,
 };
 
 // ─── ITS epoch constant ───────────────────────────────────────────────────────
@@ -36,12 +36,9 @@ use crate::security::time_service::unix_ms_to_its_ms;
 ///
 /// TimestampIts is a u64 counting milliseconds since 2004-01-01T00:00:00 UTC.
 pub fn timestamp_its_now() -> TimestampIts {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    TimestampIts(unix_ms_to_its_ms(unix_ms))
+    TimestampIts(unix_ms_to_its_ms(
+        crate::security::time_service::unix_time_ms(),
+    ))
 }
 
 // ─── ITS PDU Header helper ────────────────────────────────────────────────────

@@ -1,0 +1,6 @@
+# v2x_cli: receive CAMs, DENMs and VAMs on an interface, unsecured.
+#
+#   sudo cargo run --example v2x_cli -- --config examples/config/receive_only.toml
+
+[link]
+interface = "eth0"

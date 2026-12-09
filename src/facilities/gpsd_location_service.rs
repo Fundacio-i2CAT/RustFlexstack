@@ -3,6 +3,10 @@
 
 //! GPSD-backed Location Service.
 //!
+//! **Deprecated**: use the PoTi gpsd source
+//! ([`crate::facilities::poti::TpvSource`]), which keeps the gpsd error
+//! estimates as confidences. This service remains as an adapter.
+//!
 //! [`GpsdLocationService`] connects to a running
 //! [gpsd](https://gpsd.io/) daemon over its JSON TCP protocol and publishes
 //! real GPS fixes to every subscriber, exactly like
@@ -136,9 +140,15 @@ fn connect_and_watch(addr: &str) -> Result<BufReader<TcpStream>, std::io::Error>
 /// format:
 ///
 /// ```json
-/// {"class":"TPV","mode":3,"lat":41.552,"lon":2.134,"alt":120.0,
+/// {"class":"TPV","mode":3,"lat":41.552,"lon":2.134,"altHAE":120.0,
 ///  "speed":0.0,"track":0.0,"epx":15.0,"epy":15.0,...}
 /// ```
+///
+/// The altitude is `altHAE`, the height above the WGS84 ellipsoid (EN 302 890-2
+/// 6.1); the deprecated `alt` / `altMSL` (mean sea level) are not used.
+/// `itsGnPaiInterval` of the default GeoNetworking MIB (m).
+const DEFAULT_PAI_INTERVAL_M: f64 = 80.0;
+
 fn parse_tpv(line: &str) -> Option<GpsFix> {
     // Quick reject: must be a TPV class
     if !line.contains("\"class\":\"TPV\"") {
@@ -153,15 +163,22 @@ fn parse_tpv(line: &str) -> Option<GpsFix> {
 
     let lat = extract_f64(line, "lat")?;
     let lon = extract_f64(line, "lon")?;
-    let alt = extract_f64(line, "alt").unwrap_or(0.0);
+    let alt = extract_f64(line, "altHAE").unwrap_or(0.0);
     // gpsd uses "speed" in m/s and "track" in degrees
     let speed = extract_f64(line, "speed").unwrap_or(0.0);
     let track = extract_f64(line, "track").unwrap_or(0.0);
 
-    // PAI: consider the fix accurate if EPX and EPY are both ≤ 4 m
-    let epx = extract_f64(line, "epx").unwrap_or(f64::MAX);
-    let epy = extract_f64(line, "epy").unwrap_or(f64::MAX);
-    let pai = epx <= 4.0 && epy <= 4.0;
+    // PAI (ETSI EN 302 636-4-1): semi-major axis of the 95 % confidence ellipse
+    // below itsGnPaiInterval / 2. gpsd epx / epy are per-axis 95 % estimates, so
+    // the ellipse is scaled as in PoTi (ConfidenceLevel::Percent95PerAxis).
+    let pai = match (extract_f64(line, "epx"), extract_f64(line, "epy")) {
+        (Some(epx), Some(epy)) => {
+            let semi_major =
+                crate::facilities::poti::ConfidenceLevel::Percent95PerAxis.ellipse_95(epx.max(epy));
+            semi_major < DEFAULT_PAI_INTERVAL_M / 2.0
+        }
+        _ => false,
+    };
 
     Some(GpsFix {
         latitude: lat,
@@ -258,7 +275,7 @@ mod tests {
 
     #[test]
     fn parse_tpv_valid_3d_fix() {
-        let line = r#"{"class":"TPV","mode":3,"time":"2024-01-01T00:00:00.000Z","lat":41.552000,"lon":2.134000,"alt":120.5,"speed":10.2,"track":90.0,"epx":2.0,"epy":1.5}"#;
+        let line = r#"{"class":"TPV","mode":3,"time":"2024-01-01T00:00:00.000Z","lat":41.552000,"lon":2.134000,"altHAE":120.5,"altMSL":70.1,"alt":70.1,"speed":10.2,"track":90.0,"epx":2.0,"epy":1.5}"#;
         let fix = parse_tpv(line).unwrap();
         assert!((fix.latitude - 41.552).abs() < 1e-6);
         assert!((fix.longitude - 2.134).abs() < 1e-6);
@@ -306,8 +323,29 @@ mod tests {
 
     #[test]
     fn parse_tpv_inaccurate_position() {
-        let line = r#"{"class":"TPV","mode":3,"lat":41.0,"lon":2.0,"epx":20.0,"epy":15.0}"#;
+        // 95 % ellipse semi-major 35 × 1,249 ≈ 43,7 m ≥ 40 m: not accurate.
+        let line = r#"{"class":"TPV","mode":3,"lat":41.0,"lon":2.0,"epx":35.0,"epy":15.0}"#;
         let fix = parse_tpv(line).unwrap();
         assert!(!fix.pai);
+    }
+
+    /// PAI of EN 302 636-4-1: semi-major (per-axis 95 % × 1,249) < itsGnPaiInterval / 2.
+    #[test]
+    fn parse_tpv_pai_threshold() {
+        let pai = |epx: f64| {
+            let line =
+                format!(r#"{{"class":"TPV","mode":3,"lat":41.0,"lon":2.0,"epx":{epx},"epy":1.0}}"#);
+            parse_tpv(&line).unwrap().pai
+        };
+        assert!(pai(20.0), "20 m × 1,249 ≈ 25 m < 40 m");
+        assert!(pai(32.0), "32 m × 1,249 ≈ 39,97 m < 40 m");
+        assert!(!pai(32.1), "32,1 m × 1,249 ≈ 40,09 m");
+    }
+
+    /// The altitude is the height above the ellipsoid (altHAE), never MSL.
+    #[test]
+    fn parse_tpv_altitude_is_hae() {
+        let msl_only = r#"{"class":"TPV","mode":3,"lat":41.0,"lon":2.0,"alt":70.1,"altMSL":70.1}"#;
+        assert_eq!(parse_tpv(msl_only).unwrap().altitude_m, 0.0);
     }
 }

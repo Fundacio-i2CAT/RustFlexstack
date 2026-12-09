@@ -98,6 +98,30 @@ impl BTPRouterHandle {
     }
 }
 
+/// A BTP router without a thread ([`Router::driven`]).
+pub struct DrivenBtpRouter {
+    pub router: Router,
+    input_rx: Receiver<BTPRouterInput>,
+    stopped: bool,
+}
+
+impl DrivenBtpRouter {
+    /// Process every input sent through the handle so far, in order; returns
+    /// how many were processed. After a shutdown, as when the thread of a
+    /// spawned router ends, every input is dropped.
+    pub fn process_pending(&mut self) -> usize {
+        let mut n = 0;
+        while let Ok(input) = self.input_rx.try_recv() {
+            if self.stopped {
+                continue;
+            }
+            n += 1;
+            self.stopped = !self.router.handle_input(input);
+        }
+        n
+    }
+}
+
 // ------------------------------------------------------------------
 // Router implementation
 // ------------------------------------------------------------------
@@ -125,29 +149,48 @@ impl Router {
         (handle, gn_request_rx)
     }
 
+    /// A router driven by its owner instead of a thread (discrete-event
+    /// simulation, tests): what is sent through the returned handle waits until
+    /// [`DrivenBtpRouter::process_pending`]; GN data requests go to the returned
+    /// receiver, as with [`Router::spawn`].
+    pub fn driven(mib: Mib) -> (DrivenBtpRouter, BTPRouterHandle, Receiver<GNDataRequest>) {
+        let (input_tx, input_rx) = mpsc::channel::<BTPRouterInput>();
+        let (gn_request_tx, gn_request_rx) = mpsc::channel::<GNDataRequest>();
+        let driven = DrivenBtpRouter {
+            router: Router::new(mib, gn_request_tx),
+            input_rx,
+            stopped: false,
+        };
+        (driven, BTPRouterHandle { input_tx }, gn_request_rx)
+    }
+
     fn run(&mut self, input_rx: Receiver<BTPRouterInput>) {
-        loop {
-            match input_rx.recv() {
-                Ok(BTPRouterInput::BTPDataRequest(req)) => {
-                    self.btp_data_request(req);
-                }
-                Ok(BTPRouterInput::GNDataIndication(ind)) => {
-                    self.btp_data_indication(ind);
-                }
-                Ok(BTPRouterInput::RegisterPort(port, tx)) => {
-                    self.port_callbacks.insert(port, tx);
-                }
-                Ok(BTPRouterInput::RegisterUnsecuredPort(port, tx)) => {
-                    self.port_callbacks.insert(port, tx);
-                    self.unsecured_ports.insert(port);
-                }
-                Ok(BTPRouterInput::UnregisterPort(port)) => {
-                    self.port_callbacks.remove(&port);
-                    self.unsecured_ports.remove(&port);
-                }
-                Ok(BTPRouterInput::Shutdown) | Err(_) => break,
+        while let Ok(input) = input_rx.recv() {
+            if !self.handle_input(input) {
+                break;
             }
         }
+    }
+
+    /// Apply one input; `false` on [`BTPRouterInput::Shutdown`].
+    pub fn handle_input(&mut self, input: BTPRouterInput) -> bool {
+        match input {
+            BTPRouterInput::BTPDataRequest(req) => self.btp_data_request(req),
+            BTPRouterInput::GNDataIndication(ind) => self.btp_data_indication(ind),
+            BTPRouterInput::RegisterPort(port, tx) => {
+                self.port_callbacks.insert(port, tx);
+            }
+            BTPRouterInput::RegisterUnsecuredPort(port, tx) => {
+                self.port_callbacks.insert(port, tx);
+                self.unsecured_ports.insert(port);
+            }
+            BTPRouterInput::UnregisterPort(port) => {
+                self.port_callbacks.remove(&port);
+                self.unsecured_ports.remove(&port);
+            }
+            BTPRouterInput::Shutdown => return false,
+        }
+        true
     }
 
     // ------------------------------------------------------------------
@@ -292,6 +335,59 @@ mod tests {
         let mib = make_mib();
         let (handle, _gn_rx) = Router::spawn(mib);
         handle.shutdown();
+    }
+
+    /// A driven router processes nothing until its owner asks, then everything
+    /// in order, with no thread and no waiting (discrete-event simulation).
+    #[test]
+    fn driven_router_processes_inputs_on_demand() {
+        let (mut btp, handle, gn_rx) = Router::driven(make_mib());
+        let (port_tx, port_rx) = mpsc::channel();
+        handle.register_port(2001, port_tx);
+        let mut req = BTPDataRequest::new();
+        req.btp_type = CommonNH::BtpB;
+        req.destination_port = 2001;
+        req.gn_packet_transport_type = PacketTransportType {
+            header_type: HeaderType::Tsb,
+            header_sub_type: HeaderSubType::TopoBroadcast(TopoBroadcastHST::SingleHop),
+        };
+        req.data = vec![0xCA, 0xFE];
+        req.length = 2;
+        handle.send_btp_data_request(req);
+        let mut payload = BTPBHeader {
+            destination_port: 2001,
+            destination_port_info: 0,
+        }
+        .encode()
+        .to_vec();
+        payload.push(0xCC);
+        handle.send_gn_data_indication(make_gn_data_indication(CommonNH::BtpB, payload));
+        assert!(
+            gn_rx.try_recv().is_err() && port_rx.try_recv().is_err(),
+            "nothing before process_pending"
+        );
+
+        assert_eq!(btp.process_pending(), 3);
+        assert_eq!(
+            gn_rx.try_recv().expect("GN request").data,
+            vec![0x07, 0xD1, 0, 0, 0xCA, 0xFE]
+        );
+        assert_eq!(
+            port_rx.try_recv().expect("indication on port 2001").data,
+            vec![0xCC]
+        );
+        assert_eq!(btp.process_pending(), 0);
+
+        handle.clone().shutdown();
+        handle.send_btp_data_request(BTPDataRequest::new());
+        assert_eq!(
+            btp.process_pending(),
+            1,
+            "the shutdown; the request after it is dropped"
+        );
+        handle.send_btp_data_request(BTPDataRequest::new());
+        assert_eq!(btp.process_pending(), 0, "stopped for good");
+        assert!(gn_rx.try_recv().is_err());
     }
 
     #[test]

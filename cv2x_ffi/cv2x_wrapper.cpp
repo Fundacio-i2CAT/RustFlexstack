@@ -1,7 +1,10 @@
 /*
  * C-compatible wrapper for the Qualcomm Telematics SDK (telux) C-V2X API.
  *
- * Uses the Telux C++ SDK (libtelux_cv2x.so) v1.46.0 which handles:
+ * Shared by RustFlexstack (cv2x_ffi/) and the Python module of
+ * CV2XLinkLayerLibrary (src/): keep both copies identical.
+ *
+ * Uses the Telux C++ SDK (libtelux_cv2x.so) which handles:
  *   - QCMAP data call setup (rmnet_data15/rmnet_data16 bring-up)
  *   - QMI service registration
  *   - Flow creation and socket management
@@ -13,12 +16,14 @@
 #include "cv2x_wrapper.h"
 
 #include <cstring>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -33,11 +38,41 @@ static constexpr uint32_t SPS_SERVICE_ID  = 1u;
 static constexpr uint16_t SPS_SRC_PORT    = 2500u;
 static constexpr uint16_t EVENT_SRC_PORT  = 2501u;
 static constexpr uint16_t RX_PORT         = 9000u;
+/* Receive buffer (bytes): larger than any GN packet. */
 static constexpr uint32_t BUF_LEN         = 3000u;
-static constexpr int      TX_PRIORITY     = 3;
 
 using namespace telux::cv2x;
 using namespace telux::common;
+
+/*
+ * Telux API variants of the Cohda MK6 firmwares, chosen at build time
+ * (build.rs here, CMakeLists.txt in CV2XLinkLayerLibrary) from the symbols of
+ * the firmware's libtelux_cv2x.so and from its headers:
+ *
+ *   TELUX_LEGACY_FACTORY    Cv2xFactory::getCv2xRadioManager() without status
+ *                           callback (MK6C / MK6 ag15, Snaptel SDK 1.0-99200).
+ *   TELUX_USE_FACTORY_IMPL  only Cv2xFactoryImpl exports
+ *                           getCv2xRadioManager(InitResponseCb)
+ *                           (MK6 ag550 firmware 20).
+ *   neither                 Cv2xFactory::getCv2xRadioManager(InitResponseCb)
+ *                           (MK6 ag550 firmware 19, Snaptel SDK 1.42.7).
+ *
+ * Cv2xFactoryImpl is declared here unless the headers do
+ * (TELUX_HEADER_HAS_FACTORY_IMPL): Cohda's sample applications declare it
+ * themselves.
+ */
+#if defined(TELUX_USE_FACTORY_IMPL) && !defined(TELUX_HEADER_HAS_FACTORY_IMPL)
+namespace telux {
+namespace cv2x {
+class Cv2xFactoryImpl {
+public:
+    static Cv2xFactoryImpl &getInstance();
+    std::shared_ptr<ICv2xRadioManager> getCv2xRadioManager(
+        telux::common::InitResponseCb cb = nullptr);
+};
+}
+}
+#endif
 
 #ifndef TELUX_LEGACY_FACTORY
 namespace telux {
@@ -130,6 +165,21 @@ static int send_with_priority(int sock, const uint8_t *data, size_t len, int pri
 
 cv2x_handle_t *rfx_cv2x_init(void)
 {
+    return rfx_cv2x_init_with(nullptr);
+}
+
+cv2x_handle_t *rfx_cv2x_init_with(const rfx_cv2x_config_t *cfg)
+{
+    rfx_cv2x_config_t conf = {
+        RFX_CV2X_DEFAULT_SPS_PRIORITY,
+        RFX_CV2X_DEFAULT_SPS_PERIODICITY_MS,
+        RFX_CV2X_DEFAULT_SPS_RESERVED_BYTES,
+    };
+    if (cfg) conf = *cfg;
+    if (conf.sps_priority > static_cast<uint8_t>(Priority::PRIORITY_BACKGROUND)) {
+        conf.sps_priority = static_cast<uint8_t>(Priority::PRIORITY_BACKGROUND);
+    }
+
     auto *h = new (std::nothrow) cv2x_handle;
     if (!h) return nullptr;
 
@@ -238,9 +288,14 @@ cv2x_handle_t *rfx_cv2x_init(void)
     /* SPS flow (with optional event flow) */
     {
         SpsFlowInfo spsInfo;
-        spsInfo.priority         = Priority::PRIORITY_2;
-        spsInfo.periodicity      = Periodicity::PERIODICITY_100MS;
-        spsInfo.nbytesReserved   = BUF_LEN;
+        spsInfo.priority         = static_cast<Priority>(conf.sps_priority);
+        spsInfo.periodicity      = Periodicity::PERIODICITY_100MS; /* deprecated */
+        spsInfo.periodicityMs    = conf.sps_periodicity_ms;
+        spsInfo.nbytesReserved   = conf.sps_reserved_bytes;
+        std::cerr << "[cv2x_wrapper] SPS reservation: priority "
+                  << static_cast<int>(conf.sps_priority) << ", "
+                  << conf.sps_periodicity_ms << " ms, "
+                  << conf.sps_reserved_bytes << " bytes" << std::endl;
         spsInfo.autoRetransEnabledValid = true;
         spsInfo.autoRetransEnabled      = true;
 
@@ -328,13 +383,13 @@ cv2x_handle_t *rfx_cv2x_init(void)
     return h;
 }
 
-int rfx_cv2x_send_sps(cv2x_handle_t *h, const uint8_t *data, size_t len)
+int rfx_cv2x_send_sps(cv2x_handle_t *h, const uint8_t *data, size_t len, uint8_t traffic_class)
 {
     if (!h || !h->spsFlow) return -1;
-    return send_with_priority(h->spsFlow->getSock(), data, len, TX_PRIORITY);
+    return send_with_priority(h->spsFlow->getSock(), data, len, traffic_class);
 }
 
-int rfx_cv2x_send_event(cv2x_handle_t *h, const uint8_t *data, size_t len)
+int rfx_cv2x_send_event(cv2x_handle_t *h, const uint8_t *data, size_t len, uint8_t traffic_class)
 {
     if (!h) return -1;
 
@@ -342,7 +397,7 @@ int rfx_cv2x_send_event(cv2x_handle_t *h, const uint8_t *data, size_t len)
     auto &flow = h->eventFlow ? h->eventFlow : h->spsFlow;
     if (!flow) return -1;
 
-    return send_with_priority(flow->getSock(), data, len, TX_PRIORITY);
+    return send_with_priority(flow->getSock(), data, len, traffic_class);
 }
 
 int rfx_cv2x_receive(cv2x_handle_t *h, uint8_t *buf, size_t buf_len)

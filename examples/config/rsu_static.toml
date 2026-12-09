@@ -1,0 +1,40 @@
+# v2x_cli: a roadside unit at a surveyed position. It receives CAMs, DENMs
+# and VAMs, forwards GeoNetworking packets and keeps DENMs alive (Keep-Alive
+# Forwarding); it sends no CAMs (the CA basic service has no RSU container).
+#
+#   sudo cargo run --example v2x_cli -- --config examples/config/rsu_static.toml
+
+[station]
+type = "road_side_unit"
+station_id = 1001
+mac = "02:00:00:00:03:e9"
+
+[link]
+interface = "eth0"
+
+[security]
+mode = "static"
+at = 1
+
+[position]
+source = "static"
+
+[position.static]
+lat = 41.387
+lon = 2.112
+alt_m = 120.0
+horizontal_uncertainty_m = 0.5
+vertical_uncertainty_m = 1.0
+
+[time]
+clock = "chrony"
+
+[ldm]
+radius_m = 1000.0
+
+[den]
+keep_alive_forwarding = true
+
+[geonet]
+# Beacons announce the RSU to the neighbours (ETSI TS 103 836-4-1 clause 10.3.6).
+beacon_retransmit_timer_ms = 3000

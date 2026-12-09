@@ -1,0 +1,91 @@
+# Every key of the v2x_cli / v2x_cli_cv2x configuration, at its default.
+# Commented keys have no fixed default (it depends on other keys, or the
+# library's own default applies). Each section and key is optional; the
+# command-line flags override the file (see --help for the flag of each key).
+#
+#   v2x_cli --config my_station.toml --print-config   # the resulting configuration
+
+[station]
+# type = "passenger_car"      # pedestrian, cyclist, moped, motorcycle, passenger_car, bus,
+#                             # light_truck, heavy_truck, special_vehicle, tram,
+#                             # road_side_unit. Default: cyclist when sending VAMs.
+# station_id = 1              # default: the last four octets of the MAC address
+# mac = "02:00:00:00:00:01"   # default: random, locally administered
+# length_m = 4.5              # default per station type
+# width_m = 1.8
+
+[link]                        # v2x_cli only
+# interface = "lo"
+
+[send]
+# message = "cam"             # cam | vam; absent: receive only
+
+[security]
+mode = "none"                 # none | static | pki
+certs_dir = "certs"
+at = 1                        # static: own AT at<N>.cert / .key, the others are peers
+
+[security.pki]
+ea_url = "http://localhost:8080/ea/v1/enrolment"
+aa_url = "http://localhost:8081/aa/v1/authorization"
+reprovision = false
+# rca_cert = "certs/root_ca.cert"
+# ea_cert = "certs/ea.cert"
+# aa_cert = "certs/aa.cert"
+# canonical_key = "certs/canonical_key.pem"
+# its_id = "0011223344556677"  # default: from the canonical public key
+
+[position]
+source = "simulated"          # simulated | gpsd | static
+gpsd = "127.0.0.1:2947"
+gpsd_scale = 1.0
+# antenna = [0.0, 0.0, 0.0]   # m in the bounding box; default: the reference point
+
+[position.simulated]
+lat = 41.552
+lon = 2.134
+
+# [position.static]           # required by source = "static"
+# lat = 41.387
+# lon = 2.112
+# alt_m = 120.0
+# horizontal_uncertainty_m = 0.5
+# vertical_uncertainty_m = 1.0
+
+[time]
+clock = "system"              # system | chrony | gnss (gnss needs source = "gpsd")
+# accuracy_ms = 5.0           # system clock only; default: unknown (20 ms)
+
+[ldm]
+radius_m = 5000.0
+
+[geonet]                      # ETSI TS 103 836-4-1 Annex H
+beacon_retransmit_timer_ms = 0  # 0: no beaconing
+# pai_interval_m = 80
+# default_hop_limit = 10
+# default_packet_lifetime_s = 60
+# max_geo_area_size_km2 = 10
+# min_packet_repetition_interval_ms = 100
+
+[traffic_class]               # GN TC ID per service
+# cam = 2
+# vam = 2
+# denm = 0
+
+[poti]                        # ETSI EN 302 890-2
+# max_age_ms = 1000
+# max_time_diff_ms = 20
+# max_horizontal_confidence_m = 10.0
+# max_dead_reckoning_confidence_m = 40.93
+# max_dead_reckoning_ms = 2000
+# reactivation_fixes = 2
+
+[den]
+# keep_alive_forwarding = false
+
+[cam]
+# exterior_lights = 0         # bits lowBeam (0x80) … parkingLights (0x01)
+
+# [cv2x]                      # v2x_cli_cv2x only: the CAM SPS reservation
+# sps_periodicity_ms = 100
+# sps_reserved_bytes = 522

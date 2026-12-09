@@ -258,6 +258,11 @@ pub struct DenProtocol {
     pub receiving: HashMap<DenActionId, ReceivingEntry>,
     pub forwarding: HashMap<DenActionId, ForwardingEntry>,
     pub ego_position: Option<(i32, i32)>,
+    /// GN traffic class of the DENMs of requests without one (AppDENM_trigger
+    /// / update / terminate "Traffic class" is optional, TS 103 831 6.2), and
+    /// of KAF forwarding when the received packet's class is unknown. TS 103
+    /// 831 leaves the priority to the PCI (6.3); default TC ID 0.
+    pub default_traffic_class: TrafficClass,
     next_sequence_number: u16,
     validate: Option<DenmValidator>,
     rng: StdRng,
@@ -281,6 +286,7 @@ impl DenProtocol {
             receiving: HashMap::new(),
             forwarding: HashMap::new(),
             ego_position: None,
+            default_traffic_class: TrafficClass::default(),
             next_sequence_number: 0,
             validate,
             rng: StdRng::from_entropy(),
@@ -507,6 +513,20 @@ impl DenProtocol {
         area: Option<(Area, GeoBroadcastHST)>,
         ssp_consistent: bool,
     ) -> ReceptionOutcome {
+        self.receive_with_traffic_class(denm, now, area, None, ssp_consistent)
+    }
+
+    /// [`Self::receive`] with the GN traffic class of the received packet:
+    /// KAF forwards the DENM with it, so a forwarded DENM keeps the
+    /// originator's priority (the station default when `None`).
+    pub fn receive_with_traffic_class(
+        &mut self,
+        denm: &Denm,
+        now: u64,
+        area: Option<(Area, GeoBroadcastHST)>,
+        traffic_class: Option<TrafficClass>,
+        ssp_consistent: bool,
+    ) -> ReceptionOutcome {
         let management = &denm.denm.management;
         let action_id = DenActionId::from_asn(&management.action_id);
         let reference_time = management.reference_time.0;
@@ -570,7 +590,8 @@ impl DenProtocol {
             }
         };
         if self.kaf_enabled {
-            self.kaf_receive(action_id, denm, now, area);
+            let traffic_class = traffic_class.unwrap_or(self.default_traffic_class);
+            self.kaf_receive(action_id, denm, now, area, traffic_class);
         }
         outcome
     }
@@ -589,6 +610,7 @@ impl DenProtocol {
         denm: &Denm,
         now: u64,
         area: Option<(Area, GeoBroadcastHST)>,
+        traffic_class: TrafficClass,
     ) {
         let management = &denm.denm.management;
         let reference_time = management.reference_time.0;
@@ -632,11 +654,7 @@ impl DenProtocol {
                 next_forwarding: Some(now + timeout),
                 area,
                 area_type,
-                traffic_class: TrafficClass {
-                    scf: false,
-                    channel_offload: false,
-                    tc_id: 0,
-                },
+                traffic_class,
             },
         );
     }
@@ -810,11 +828,7 @@ impl DenProtocol {
         let area = request
             .destination_area
             .unwrap_or_else(|| default_area(&request.event_position));
-        let traffic_class = request.traffic_class.unwrap_or(TrafficClass {
-            scf: false,
-            channel_offload: false,
-            tc_id: 0,
-        });
+        let traffic_class = request.traffic_class.unwrap_or(self.default_traffic_class);
         let mut entry = OriginatingEntry {
             denm: denm.clone(),
             state,
@@ -1564,5 +1578,38 @@ mod tests {
         let north_500m = LAT + (500.0 / 111_195.0 * 1e7) as i32;
         assert!(inside_area(&rect, r, LAT, east_500m));
         assert!(!inside_area(&rect, r, north_500m, LON));
+    }
+
+    /// Requests without a traffic class get the station default; KAF forwards
+    /// with the received packet's class (the default when unknown).
+    #[test]
+    fn traffic_class_default_and_kaf() {
+        let mut a = station(7);
+        a.default_traffic_class = TrafficClass::with_tc_id(1);
+        let mut r = req();
+        r.transmission_interval = Some(100);
+        r.validity_duration = Some(10);
+        let (_, out) = a.trigger(&r, T0);
+        assert_eq!(out[0].traffic_class, TrafficClass::with_tc_id(1));
+        r.traffic_class = Some(TrafficClass::with_tc_id(0));
+        let (_, own) = a.trigger(&r, T0);
+        assert_eq!(
+            own[0].traffic_class,
+            TrafficClass::with_tc_id(0),
+            "the request's class wins"
+        );
+
+        let d = ota(&out[0]);
+        for (received, expected) in [(Some(TrafficClass::with_tc_id(2)), 2), (None, 3)] {
+            let mut f = kaf_station(9);
+            f.default_traffic_class = TrafficClass::with_tc_id(3);
+            f.set_ego_position(LAT, LON);
+            f.receive_with_traffic_class(&d, T0, kaf_area(), received, true);
+            let forwarded = forwards(&mut f, T0 + 1_000);
+            assert!(!forwarded.is_empty(), "KAF forwards");
+            assert!(forwarded
+                .iter()
+                .all(|(_, o)| o.traffic_class.tc_id == expected));
+        }
     }
 }

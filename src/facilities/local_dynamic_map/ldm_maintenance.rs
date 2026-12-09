@@ -38,7 +38,7 @@ pub struct AreaCenter {
 
 impl AreaCenter {
     /// Create a new `AreaCenter` set to the given ETSI coordinates.
-    fn new(lat_etsi: i32, lon_etsi: i32) -> Self {
+    pub(crate) fn new(lat_etsi: i32, lon_etsi: i32) -> Self {
         AreaCenter {
             lat: Arc::new(AtomicI32::new(lat_etsi)),
             lon: Arc::new(AtomicI32::new(lon_etsi)),
@@ -105,29 +105,33 @@ impl LdmMaintenance {
 
                     // If all strong references are gone, exit cleanly.
                     let Some(svc) = weak.upgrade() else { break };
-
-                    {
-                        let mut store = svc.store.write().unwrap();
-
-                        // 1. Expiry-based garbage collection.
-                        let _ = store.remove_expired();
-
-                        // 2. Spatial garbage collection (if area is defined).
-                        if area_radius_m > 0.0 {
-                            let _ = store.remove_out_of_area(
-                                center_clone.lat(),
-                                center_clone.lon(),
-                                area_radius_m,
-                            );
-                        }
-                    } // write lock released here
-
-                    // 3. Fire subscriptions (takes store read-lock internally).
-                    svc.fire_subscriptions();
+                    Self::run_cycle(&svc, &center_clone, area_radius_m);
                 }
             })
             .expect("failed to spawn ldm-maintenance thread");
 
         center
+    }
+
+    /// One maintenance cycle: expiry GC (TimestampIts), spatial GC around
+    /// `center` (when `area_radius_m > 0`), subscriptions. The thread of
+    /// [`Self::spawn`] runs it every second; a driven LDM
+    /// ([`super::LdmFacility::new_driven`]) when its owner calls
+    /// [`super::LdmFacility::maintain`].
+    pub fn run_cycle(svc: &LdmService, center: &AreaCenter, area_radius_m: f64) {
+        {
+            let mut store = svc.store.write().unwrap();
+
+            // 1. Expiry-based garbage collection.
+            let _ = store.remove_expired();
+
+            // 2. Spatial garbage collection (if area is defined).
+            if area_radius_m > 0.0 {
+                let _ = store.remove_out_of_area(center.lat(), center.lon(), area_radius_m);
+            }
+        } // write lock released here
+
+        // 3. Fire subscriptions (takes store read-lock internally).
+        svc.fire_subscriptions();
     }
 }
